@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Gemini Computer</string>
+    <string name="accessibility_service_label">Gemini Computer Screen Control</string>
+    <string name="accessibility_service_description">Allows Gemini Computer to inspect the current screen and perform taps, scrolls, and text input only when you run a screen automation task (with confirmation required before sensitive actions).</string>
+</resources>
