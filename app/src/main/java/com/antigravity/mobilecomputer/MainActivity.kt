@@ -156,34 +156,65 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                fun openAppDetailsSettings() {
+                    runCatching {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:$packageName")
+                            )
+                        )
+                    }
+                }
+
                 Scaffold(
                     snackbarHost = { SnackbarHost(snackbarHostState) },
                     bottomBar = {
-                        NavigationBar {
-                            NavigationBarItem(
-                                selected = selectedTab == AppTab.AGENT,
-                                onClick = { vm.selectTab(AppTab.AGENT) },
-                                icon = { Icon(Icons.Default.SmartToy, contentDescription = "Agent") },
-                                label = { Text("Agent") }
+                        Column {
+                            androidx.compose.material3.HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant,
+                                thickness = 1.dp
                             )
-                            NavigationBarItem(
-                                selected = selectedTab == AppTab.HEALTH,
-                                onClick = { vm.selectTab(AppTab.HEALTH) },
-                                icon = { Icon(Icons.Default.Build, contentDescription = "Health") },
-                                label = { Text("Health") }
-                            )
-                            NavigationBarItem(
-                                selected = selectedTab == AppTab.FILES,
-                                onClick = { vm.selectTab(AppTab.FILES) },
-                                icon = { Icon(Icons.Default.Folder, contentDescription = "Files") },
-                                label = { Text("Files") }
-                            )
-                            NavigationBarItem(
-                                selected = selectedTab == AppTab.SETTINGS,
-                                onClick = { vm.selectTab(AppTab.SETTINGS) },
-                                icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
-                                label = { Text("Settings") }
-                            )
+                            NavigationBar(
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                tonalElevation = 0.dp
+                            ) {
+                                val navColors = androidx.compose.material3.NavigationBarItemDefaults.colors(
+                                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                                    selectedTextColor = MaterialTheme.colorScheme.primary,
+                                    indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                NavigationBarItem(
+                                    selected = selectedTab == AppTab.AGENT,
+                                    onClick = { vm.selectTab(AppTab.AGENT) },
+                                    icon = { Icon(Icons.Default.SmartToy, contentDescription = "Agent") },
+                                    label = { Text("Agent") },
+                                    colors = navColors
+                                )
+                                NavigationBarItem(
+                                    selected = selectedTab == AppTab.HEALTH,
+                                    onClick = { vm.selectTab(AppTab.HEALTH) },
+                                    icon = { Icon(Icons.Default.Build, contentDescription = "Health") },
+                                    label = { Text("Health") },
+                                    colors = navColors
+                                )
+                                NavigationBarItem(
+                                    selected = selectedTab == AppTab.FILES,
+                                    onClick = { vm.selectTab(AppTab.FILES) },
+                                    icon = { Icon(Icons.Default.Folder, contentDescription = "Files") },
+                                    label = { Text("Files") },
+                                    colors = navColors
+                                )
+                                NavigationBarItem(
+                                    selected = selectedTab == AppTab.SETTINGS,
+                                    onClick = { vm.selectTab(AppTab.SETTINGS) },
+                                    icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                                    label = { Text("Settings") },
+                                    colors = navColors
+                                )
+                            }
                         }
                     }
                 ) { innerPadding ->
@@ -246,6 +277,7 @@ class MainActivity : ComponentActivity() {
                                 onToggleExtraPrompts = { vm.setExtraPromptsEnabled(it) },
                                 onToggleWebTools = { vm.setWebToolsEnabled(it) },
                                 onOpenAccessibilitySettings = { openAccessibilitySettings() },
+                                onOpenAppInfo = { openAppDetailsSettings() },
                                 onOpenOverlaySettings = { openOverlaySettings() },
                                 onRequestNotificationPermission = {
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
