@@ -47,6 +47,7 @@ fun SettingsScreen(
     onTestConnection: (String) -> Unit,
     onSelectModel: (String) -> Unit,
     onToggleExtraPrompts: (Boolean) -> Unit,
+    onToggleWebTools: (Boolean) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
@@ -162,6 +163,27 @@ fun SettingsScreen(
                                 style = MaterialTheme.typography.bodyMedium
                             )
                         }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("Web Search & Cloud Tools", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                text = "Include Google Search grounding, URL context & Python sandbox in chat (keep OFF for Free Tier keys to avoid 429 quota limits).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = state.webToolsEnabled,
+                            onCheckedChange = onToggleWebTools
+                        )
                     }
                 }
             }

@@ -11,7 +11,8 @@ object InteractionsJsonCodec {
         attachments: List<InputAttachment>,
         functionResults: List<FunctionResultPayload>,
         previousInteractionId: String?,
-        systemInstruction: String
+        systemInstruction: String,
+        includeBuiltInWebTools: Boolean = false
     ): String {
         val root = JSONObject()
         root.put("model", model)
@@ -20,7 +21,7 @@ object InteractionsJsonCodec {
         if (!previousInteractionId.isNullOrBlank()) {
             root.put("previous_interaction_id", previousInteractionId)
         }
-        root.put("tools", buildMode1Tools())
+        root.put("tools", buildMode1Tools(includeBuiltInWebTools))
         root.put("input", buildInputArray(inputText, attachments, null, functionResults))
         return root.toString()
     }
@@ -255,11 +256,13 @@ object InteractionsJsonCodec {
         return array
     }
 
-    private fun buildMode1Tools(): JSONArray {
+    private fun buildMode1Tools(includeBuiltInWebTools: Boolean): JSONArray {
         return JSONArray().apply {
-            put(JSONObject().put("type", "google_search"))
-            put(JSONObject().put("type", "code_execution"))
-            put(JSONObject().put("type", "url_context"))
+            if (includeBuiltInWebTools) {
+                put(JSONObject().put("type", "google_search"))
+                put(JSONObject().put("type", "code_execution"))
+                put(JSONObject().put("type", "url_context"))
+            }
             put(functionDecl("get_device_health", "Gets current Android battery percentage, temperature, charging state, thermal status, and device model.", emptyMap()))
             put(functionDecl("get_storage_and_ram", "Gets free/total internal storage and available/total RAM in MB/GB.", emptyMap()))
             put(functionDecl("get_network_status", "Gets current network transport (Wi-Fi or Cellular), validated internet status, and connection details.", emptyMap()))

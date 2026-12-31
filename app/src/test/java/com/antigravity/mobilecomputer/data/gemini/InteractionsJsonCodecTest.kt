@@ -12,6 +12,26 @@ import org.junit.Test
 class InteractionsJsonCodecTest {
 
     @Test
+    fun buildMode1Request_omitsBuiltInWebToolsByDefaultForFreeTier() {
+        val reqStr = InteractionsJsonCodec.buildMode1Request(
+            model = SupportedGeminiModels.DEFAULT_MODEL,
+            inputText = "hi",
+            attachments = emptyList(),
+            functionResults = emptyList(),
+            previousInteractionId = null,
+            systemInstruction = "Help user on Android"
+        )
+
+        val json = JSONObject(reqStr)
+        val tools = json.getJSONArray("tools")
+        val toolTypes = (0 until tools.length()).map { tools.getJSONObject(it).getString("type") }
+        assertFalse(toolTypes.contains("google_search"))
+        assertFalse(toolTypes.contains("code_execution"))
+        assertFalse(toolTypes.contains("url_context"))
+        assertEquals(10, tools.length())
+    }
+
+    @Test
     fun buildMode1Request_includesAllToolsFollowUpFieldsAndOmitsToolChoiceAuto() {
         val reqStr = InteractionsJsonCodec.buildMode1Request(
             model = SupportedGeminiModels.DEFAULT_MODEL,
@@ -19,7 +39,8 @@ class InteractionsJsonCodecTest {
             attachments = emptyList(),
             functionResults = emptyList(),
             previousInteractionId = "int_prev_123",
-            systemInstruction = "Help user on Android"
+            systemInstruction = "Help user on Android",
+            includeBuiltInWebTools = true
         )
 
         val json = JSONObject(reqStr)

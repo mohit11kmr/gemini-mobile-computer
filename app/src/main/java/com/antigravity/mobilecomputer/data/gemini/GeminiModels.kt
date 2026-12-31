@@ -12,11 +12,11 @@ object SupportedGeminiModels {
     )
 
     fun labelFor(model: String): String = when (model) {
-        "gemini-4-hydrogen" -> "Gemini 4 Hydrogen (Default Fast)"
-        "gemini-3.8-flash" -> "Gemini 3.8 Flash"
-        "gemini-3.5-flash-lite" -> "Gemini 3.5 Flash-Lite (Lowest Cost)"
-        "gemini-4-neon" -> "Gemini 4 Neon (High Intelligence)"
-        "gemini-4-carbon" -> "Gemini 4 Carbon (Deep Reasoning)"
+        "gemini-4-hydrogen" -> "Gemini 4 Hydrogen (Default • Free Tier)"
+        "gemini-3.8-flash" -> "Gemini 3.8 Flash (Agentic • Free Tier)"
+        "gemini-3.5-flash-lite" -> "Gemini 3.5 Flash-Lite (Lowest Cost • Free Tier)"
+        "gemini-4-neon" -> "Gemini 4 Neon (Paid Tier Only)"
+        "gemini-4-carbon" -> "Gemini 4 Carbon (Deep Reasoning • Paid Tier Only)"
         else -> model
     }
 }

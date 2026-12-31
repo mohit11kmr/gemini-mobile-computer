@@ -13,6 +13,8 @@ interface AppSettingsStore {
     fun setSelectedModel(model: String)
     fun isExtraPromptsEnabled(): Boolean
     fun setExtraPromptsEnabled(enabled: Boolean)
+    fun isWebToolsEnabled(): Boolean
+    fun setWebToolsEnabled(enabled: Boolean)
 }
 
 class ApiKeyStore(context: Context) : AppSettingsStore {
@@ -46,6 +48,14 @@ class ApiKeyStore(context: Context) : AppSettingsStore {
         prefs.edit().putBoolean(KEY_EXTRA_PROMPTS, enabled).apply()
     }
 
+    override fun isWebToolsEnabled(): Boolean {
+        return prefs.getBoolean(KEY_WEB_TOOLS, false)
+    }
+
+    override fun setWebToolsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_WEB_TOOLS, enabled).apply()
+    }
+
     @Suppress("DEPRECATION")
     private fun createEncryptedPrefs(appContext: Context): SharedPreferences {
         val masterKey = MasterKey.Builder(appContext)
@@ -65,5 +75,6 @@ class ApiKeyStore(context: Context) : AppSettingsStore {
         private const val KEY_API_KEY = "gemini_api_key"
         private const val KEY_SELECTED_MODEL = "selected_model"
         private const val KEY_EXTRA_PROMPTS = "extra_prompts_enabled"
+        private const val KEY_WEB_TOOLS = "web_tools_enabled"
     }
 }

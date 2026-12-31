@@ -163,6 +163,8 @@ class AgentOrchestrator(
         var pendingResults = emptyList<FunctionResultPayload>()
         var currentInput: String? = userText
         var currentAttachments = attachments
+        var activeWebTools = withContext(Dispatchers.IO) { settingsStore.isWebToolsEnabled() }
+        var retriedWithoutWebTools = false
 
         for (round in 0 until MAX_MODE1_ROUNDS) {
             if (stopRequested) {
@@ -176,9 +178,33 @@ class AgentOrchestrator(
                 attachments = currentAttachments,
                 functionResults = pendingResults,
                 previousInteractionId = turnPrevId,
-                systemInstruction = MODE1_SYSTEM_INSTRUCTION
+                systemInstruction = MODE1_SYSTEM_INSTRUCTION,
+                includeBuiltInWebTools = activeWebTools
             )
-            val result = gateway.createInteraction(apiKey, reqJson)
+            var result = gateway.createInteraction(apiKey, reqJson)
+            if (result.isFailure && activeWebTools && !retriedWithoutWebTools && pendingResults.isEmpty()) {
+                val errMsg = result.exceptionOrNull()?.message.orEmpty()
+                if (errMsg.contains("(429)") || errMsg.contains("(403)") || errMsg.contains("(400)")) {
+                    activeWebTools = false
+                    retriedWithoutWebTools = true
+                    accumulatedCards.add(
+                        ToolExecutionCard(
+                            title = "Free-Tier Fallback",
+                            detail = "Retried without Google Search / Cloud web tools"
+                        )
+                    )
+                    val fallbackJson = InteractionsJsonCodec.buildMode1Request(
+                        model = model,
+                        inputText = currentInput,
+                        attachments = currentAttachments,
+                        functionResults = pendingResults,
+                        previousInteractionId = turnPrevId,
+                        systemInstruction = MODE1_SYSTEM_INSTRUCTION,
+                        includeBuiltInWebTools = false
+                    )
+                    result = gateway.createInteraction(apiKey, fallbackJson)
+                }
+            }
             val response = result.getOrElse { err ->
                 // Preserve lastSettledId without overwriting with an unresolved requires_action ID
                 appendAssistant("Error: ${err.message ?: "Request failed"}", accumulatedCards)
@@ -416,8 +442,14 @@ class AgentOrchestrator(
                     systemInstruction = MODE2_SYSTEM_INSTRUCTION
                 )
                 val res = gateway.createInteraction(apiKey, reqJson).getOrElse { err ->
-                    cards.add(ToolExecutionCard("Automation Error", err.message ?: "API error", isError = true))
-                    return Mode2Outcome("Screen automation failed: ${err.message}")
+                    val errDetail = err.message ?: "API error"
+                    cards.add(ToolExecutionCard("Automation Error", errDetail, isError = true))
+                    val tip = if (errDetail.contains("(429)") || errDetail.contains("(403)")) {
+                        "\n\nTip: Direct Screen Mode (computer_use) requires a Paid Tier Google AI Studio account. Turn OFF 'Direct Screen Mode' to let Mode 1 use device tools instead."
+                    } else {
+                        ""
+                    }
+                    return Mode2Outcome("Screen automation failed: $errDetail$tip")
                 }
 
                 val statusLower = res.status.lowercase()
@@ -696,8 +728,7 @@ class AgentOrchestrator(
             You are Gemini Mobile Computer, a helpful Android 14 AI assistant and device companion.
             Respond clearly in the user's language (English, Hindi, or Hinglish).
             - For phone health/battery/storage/RAM/network/apps questions, use your device function tools.
-            - For calculations, data processing, or coding tasks, use code_execution (Python).
-            - For live web info, use google_search or url_context.
+            - If enabled in Settings, use code_execution for Python calculations and google_search or url_context for live web info.
             - To save notes, reports, or generated scripts locally on the user's phone, use save_workspace_file.
             - To open an app or settings screen directly, use open_app or open_settings_page.
             - Only call run_ui_automation(goal) when the user explicitly wants multi-step screen control inside another app.

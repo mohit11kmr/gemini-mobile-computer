@@ -481,15 +481,98 @@ class AgentOrchestratorTest {
         assertFalse(orchestrator.uiState.value.isRunning)
     }
 
+    @Test
+    fun mode1_byDefault_omitsBuiltInWebToolsForFreeTierCompatibility() = runTest {
+        val gateway = FakeGateway(
+            listOf(
+                Result.success(
+                    ParsedInteractionResponse(
+                        id = "int_free_1",
+                        status = "completed",
+                        outputText = "Hello! Main madad ke liye ready hu.",
+                        functionCalls = emptyList(),
+                        toolCards = emptyList()
+                    )
+                )
+            )
+        )
+        val orchestrator = createOrchestrator(gateway = gateway, webToolsEnabled = false)
+        orchestrator.sendUserMessage("hi")
+
+        assertEquals(1, gateway.recordedBodies.size)
+        val body = JSONObject(gateway.recordedBodies[0])
+        val tools = body.getJSONArray("tools")
+        val types = (0 until tools.length()).map { tools.getJSONObject(it).getString("type") }
+        assertFalse(types.contains("google_search"))
+        assertFalse(types.contains("code_execution"))
+        assertFalse(types.contains("url_context"))
+        assertEquals(10, tools.length())
+    }
+
+    @Test
+    fun mode1_whenWebToolsEnabledHits429_retriesWithoutBuiltInWebTools() = runTest {
+        val gateway = FakeGateway(
+            listOf(
+                Result.failure(IllegalStateException("Rate limit or quota exceeded (429): quota_exceeded for google_search")),
+                Result.success(
+                    ParsedInteractionResponse(
+                        id = "int_retry_ok",
+                        status = "completed",
+                        outputText = "Namaste! Kaise madad karu?",
+                        functionCalls = emptyList(),
+                        toolCards = emptyList()
+                    )
+                )
+            )
+        )
+        val orchestrator = createOrchestrator(gateway = gateway, webToolsEnabled = true)
+        orchestrator.sendUserMessage("hi")
+
+        assertEquals(2, gateway.recordedBodies.size)
+        val firstTypes = JSONObject(gateway.recordedBodies[0]).getJSONArray("tools")
+            .let { arr -> (0 until arr.length()).map { arr.getJSONObject(it).getString("type") } }
+        val secondTypes = JSONObject(gateway.recordedBodies[1]).getJSONArray("tools")
+            .let { arr -> (0 until arr.length()).map { arr.getJSONObject(it).getString("type") } }
+
+        assertTrue(firstTypes.contains("google_search"))
+        assertFalse(secondTypes.contains("google_search"))
+        assertFalse(secondTypes.contains("code_execution"))
+        assertFalse(secondTypes.contains("url_context"))
+
+        val last = orchestrator.uiState.value.messages.last()
+        assertEquals("Namaste! Kaise madad karu?", last.text)
+        assertTrue(last.toolCards.any { it.title.contains("Fallback", ignoreCase = true) })
+    }
+
+    @Test
+    fun mode2_when429Returned_mentionsDirectScreenModePaidTierAndAccessibilityAlternative() = runTest {
+        val gateway = FakeGateway(
+            listOf(
+                Result.failure(IllegalStateException("Rate limit or quota exceeded (429): You exceeded your current quota"))
+            )
+        )
+        val orchestrator = createOrchestrator(gateway = gateway)
+        orchestrator.sendUserMessage("Open Settings", forceScreenControl = true)
+
+        val lastText = orchestrator.uiState.value.messages.last().text
+        assertTrue(lastText.contains("429"))
+        assertTrue(lastText.contains("Direct Screen Mode", ignoreCase = true))
+        assertTrue(lastText.contains("Paid Tier", ignoreCase = true))
+    }
+
     private fun createOrchestrator(
         gateway: FakeGateway,
         phone: FakePhoneController = FakePhoneController(),
         prompter: ConfirmationPrompter = FakeConfirmationPrompter(approveAll = true),
-        extraPrompts: Boolean = false
+        extraPrompts: Boolean = false,
+        webToolsEnabled: Boolean = false
     ): AgentOrchestrator {
         return AgentOrchestrator(
             gateway = gateway,
-            settingsStore = FakeSettingsStore(extraPromptsEnabled = extraPrompts),
+            settingsStore = FakeSettingsStore(
+                extraPromptsEnabled = extraPrompts,
+                webToolsEnabled = webToolsEnabled
+            ),
             deviceTools = FakeDeviceTools(),
             workspaceStorage = WorkspaceStorage(tempFolder.newFolder("ws_${System.nanoTime()}")),
             phoneController = phone,
@@ -519,7 +602,8 @@ class AgentOrchestratorTest {
     private class FakeSettingsStore(
         private var apiKey: String = "test_key",
         private var model: String = "gemini-4-hydrogen",
-        private var extraPromptsEnabled: Boolean = false
+        private var extraPromptsEnabled: Boolean = false,
+        private var webToolsEnabled: Boolean = false
     ) : AppSettingsStore {
         override fun getApiKey(): String = apiKey
         override fun setApiKey(key: String) { apiKey = key }
@@ -527,6 +611,8 @@ class AgentOrchestratorTest {
         override fun setSelectedModel(model: String) { this.model = model }
         override fun isExtraPromptsEnabled(): Boolean = extraPromptsEnabled
         override fun setExtraPromptsEnabled(enabled: Boolean) { extraPromptsEnabled = enabled }
+        override fun isWebToolsEnabled(): Boolean = webToolsEnabled
+        override fun setWebToolsEnabled(enabled: Boolean) { webToolsEnabled = enabled }
     }
 
     private class FakeDeviceTools : DeviceToolsGateway {

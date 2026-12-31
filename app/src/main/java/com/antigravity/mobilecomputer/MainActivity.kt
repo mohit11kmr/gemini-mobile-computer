@@ -244,6 +244,7 @@ class MainActivity : ComponentActivity() {
                                 onTestConnection = { vm.testGeminiConnection(it) },
                                 onSelectModel = { vm.selectModel(it) },
                                 onToggleExtraPrompts = { vm.setExtraPromptsEnabled(it) },
+                                onToggleWebTools = { vm.setWebToolsEnabled(it) },
                                 onOpenAccessibilitySettings = { openAccessibilitySettings() },
                                 onOpenOverlaySettings = { openOverlaySettings() },
                                 onRequestNotificationPermission = {

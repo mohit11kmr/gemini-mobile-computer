@@ -65,6 +65,7 @@ data class SettingsUiState(
     val apiKeyMasked: String = "",
     val selectedModel: String = "gemini-4-hydrogen",
     val extraPromptsEnabled: Boolean = false,
+    val webToolsEnabled: Boolean = false,
     val isAccessibilityEnabled: Boolean = false,
     val isOverlayEnabled: Boolean = false,
     val isNotificationsGranted: Boolean = false,
@@ -364,6 +365,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 apiKeyMasked = masked,
                 selectedModel = apiKeyStore.getSelectedModel(),
                 extraPromptsEnabled = apiKeyStore.isExtraPromptsEnabled(),
+                webToolsEnabled = apiKeyStore.isWebToolsEnabled(),
                 isAccessibilityEnabled = PhoneControlAccessibilityService.isEnabled(appContext),
                 isOverlayEnabled = Settings.canDrawOverlays(appContext),
                 isNotificationsGranted = notificationsOk,
@@ -376,7 +378,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             apiKeyStore.setApiKey(rawKey)
             refreshSettingsSync()
-            _settingsState.update { it.copy(connectionMessage = "API key saved securely.") }
+            _settingsState.update {
+                it.copy(connectionMessage = "API key saved securely. Tap 'Test Connection' to verify quota.")
+            }
         }
     }
 
@@ -390,6 +394,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setExtraPromptsEnabled(enabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
             apiKeyStore.setExtraPromptsEnabled(enabled)
+            refreshSettingsSync()
+        }
+    }
+
+    fun setWebToolsEnabled(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            apiKeyStore.setWebToolsEnabled(enabled)
             refreshSettingsSync()
         }
     }
