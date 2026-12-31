@@ -59,10 +59,11 @@ class InteractionsJsonCodecTest {
     fun buildMode1Request_encodesAttachmentsAndFunctionResults() {
         val reqStr = InteractionsJsonCodec.buildMode1Request(
             model = "gemini-3.8-flash",
-            inputText = "Analyze attached log and image",
+            inputText = "Analyze attached log, image, and PDF",
             attachments = listOf(
                 InputAttachment.TextFile(name = "bug.log", content = "Fatal Exception"),
-                InputAttachment.Image(name = "screen.png", mimeType = "image/png", base64Data = "AAAA")
+                InputAttachment.Image(name = "screen.png", mimeType = "image/png", base64Data = "AAAA"),
+                InputAttachment.Document(name = "bill.pdf", mimeType = "application/pdf", base64Data = "PDF_B64")
             ),
             functionResults = emptyList(),
             previousInteractionId = null,
@@ -71,11 +72,14 @@ class InteractionsJsonCodecTest {
         val json = JSONObject(reqStr)
         assertFalse(json.has("previous_interaction_id"))
         val inputArr = json.getJSONArray("input")
-        assertEquals(3, inputArr.length())
+        assertEquals(4, inputArr.length())
         assertEquals("text", inputArr.getJSONObject(0).getString("type"))
         assertTrue(inputArr.getJSONObject(1).getString("text").contains("bug.log"))
         assertEquals("image", inputArr.getJSONObject(2).getString("type"))
         assertEquals("AAAA", inputArr.getJSONObject(2).getString("data"))
+        assertEquals("document", inputArr.getJSONObject(3).getString("type"))
+        assertEquals("application/pdf", inputArr.getJSONObject(3).getString("mime_type"))
+        assertEquals("PDF_B64", inputArr.getJSONObject(3).getString("data"))
     }
 
     @Test

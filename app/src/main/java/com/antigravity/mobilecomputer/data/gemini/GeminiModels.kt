@@ -34,6 +34,12 @@ sealed class InputAttachment {
         val mimeType: String,
         val base64Data: String
     ) : InputAttachment()
+
+    data class Document(
+        override val name: String,
+        val mimeType: String,
+        val base64Data: String
+    ) : InputAttachment()
 }
 
 data class ToolExecutionCard(

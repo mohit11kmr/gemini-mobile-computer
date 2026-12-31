@@ -23,6 +23,8 @@ interface PhoneController {
     fun isAccessibilityEnabled(): Boolean
     suspend fun captureScreen(): ScreenCaptureResult
     fun hitTestNode(px: Float, py: Float): NodeSnapshot
+    fun hitTestFocusedNode(): NodeSnapshot
+    fun scanWindowSecurity(): Pair<String, Boolean>
     suspend fun performClick(px: Float, py: Float): Boolean
     suspend fun performLongPress(px: Float, py: Float, durationMs: Long): Boolean
     suspend fun performDrag(startX: Float, startY: Float, endX: Float, endY: Float): Boolean

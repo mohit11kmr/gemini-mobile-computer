@@ -33,7 +33,6 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
@@ -45,11 +44,9 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -67,7 +64,6 @@ import com.antigravity.mobilecomputer.data.gemini.ChatMessage
 import com.antigravity.mobilecomputer.data.gemini.ChatRole
 import com.antigravity.mobilecomputer.data.gemini.InputAttachment
 import com.antigravity.mobilecomputer.data.gemini.ToolExecutionCard
-import com.antigravity.mobilecomputer.service.PendingConfirmationUi
 
 @Composable
 fun AgentScreen(
@@ -77,7 +73,6 @@ fun AgentScreen(
     selectedModel: String,
     screenControlMode: Boolean,
     pendingAttachments: List<InputAttachment>,
-    pendingConfirmation: PendingConfirmationUi?,
     onToggleScreenControlMode: () -> Unit,
     onSendPrompt: (String) -> Unit,
     onStopRun: () -> Unit,
@@ -294,47 +289,6 @@ fun AgentScreen(
                 }
             }
         }
-    }
-
-    if (pendingConfirmation != null) {
-        AlertDialog(
-            onDismissRequest = pendingConfirmation.onDeny,
-            title = {
-                Text(
-                    text = "Confirm Sensitive Action",
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.tertiary
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = pendingConfirmation.title,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = pendingConfirmation.reason,
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                    Text(
-                        text = "Category: ${pendingConfirmation.category.name}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            },
-            confirmButton = {
-                Button(onClick = pendingConfirmation.onAllow) {
-                    Text("Allow Once")
-                }
-            },
-            dismissButton = {
-                OutlinedButton(onClick = pendingConfirmation.onDeny) {
-                    Text("Stop / Deny")
-                }
-            }
-        )
     }
 }
 

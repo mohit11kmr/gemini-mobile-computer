@@ -13,7 +13,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -21,9 +23,13 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -34,6 +40,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -56,6 +64,7 @@ class MainActivity : ComponentActivity() {
                 val agentState by vm.agentState.collectAsState()
                 val healthState by vm.healthState.collectAsState()
                 val workspaceFiles by vm.workspaceFiles.collectAsState()
+                val filePreview by vm.filePreview.collectAsState()
                 val settingsState by vm.settingsState.collectAsState()
                 val pendingAttachments by vm.pendingAttachments.collectAsState()
                 val screenControlMode by vm.screenControlMode.collectAsState()
@@ -191,12 +200,13 @@ class MainActivity : ComponentActivity() {
                                 selectedModel = settingsState.selectedModel,
                                 screenControlMode = screenControlMode,
                                 pendingAttachments = pendingAttachments,
-                                pendingConfirmation = pendingConfirmation,
                                 onToggleScreenControlMode = { vm.toggleScreenControlMode() },
                                 onSendPrompt = { vm.sendAgentPrompt(it) },
                                 onStopRun = { vm.stopAgentRun() },
                                 onClearChat = { vm.clearChat() },
-                                onAttachClick = { attachLauncher.launch(arrayOf("text/*", "image/*", "application/json", "*/*")) },
+                                onAttachClick = {
+                                    attachLauncher.launch(arrayOf("text/*", "image/*", "application/pdf", "application/json", "*/*"))
+                                },
                                 onRemoveAttachment = { vm.removeAttachment(it) },
                                 onMicClick = { launchSpeechInput() },
                                 onOpenSettings = { vm.selectTab(AppTab.SETTINGS) },
@@ -214,14 +224,15 @@ class MainActivity : ComponentActivity() {
 
                             AppTab.FILES -> FilesScreen(
                                 files = workspaceFiles,
+                                filePreview = filePreview,
                                 onImportFileClick = { importLauncher.launch(arrayOf("*/*")) },
                                 onCreateFile = { name, content -> vm.createWorkspaceFile(name, content) },
-                                onReadFile = { name -> vm.readWorkspaceText(name) },
+                                onOpenPreview = { name -> vm.openWorkspacePreview(name) },
+                                onDismissPreview = { vm.dismissWorkspacePreview() },
                                 onSendToGemini = { name -> vm.sendWorkspaceFileToAgent(name) },
                                 onShareFile = { name ->
-                                    val share = vm.buildShareIntent(name)
-                                    if (share != null) {
-                                        startActivity(Intent.createChooser(share, "Share $name"))
+                                    vm.shareWorkspaceFile(name) { shareIntent ->
+                                        startActivity(Intent.createChooser(shareIntent, "Share $name"))
                                     }
                                 },
                                 onDeleteFile = { name -> vm.deleteWorkspaceFile(name) }
@@ -242,6 +253,49 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onRequestMicPermission = {
                                     micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            )
+                        }
+
+                        // Global HITL confirmation modal rendered regardless of active tab
+                        val activeConfirm = pendingConfirmation
+                        if (activeConfirm != null) {
+                            AlertDialog(
+                                onDismissRequest = activeConfirm.onDeny,
+                                title = {
+                                    Text(
+                                        text = "Confirm Sensitive Action",
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.tertiary
+                                    )
+                                },
+                                text = {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            text = activeConfirm.title,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = activeConfirm.reason,
+                                            style = MaterialTheme.typography.bodyMedium
+                                        )
+                                        Text(
+                                            text = "Category: ${activeConfirm.category.name}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                },
+                                confirmButton = {
+                                    Button(onClick = activeConfirm.onAllow) {
+                                        Text("Allow Once")
+                                    }
+                                },
+                                dismissButton = {
+                                    OutlinedButton(onClick = activeConfirm.onDeny) {
+                                        Text("Stop / Deny")
+                                    }
                                 }
                             )
                         }

@@ -27,7 +27,8 @@ data class ActionContext(
     val windowPackage: String = "",
     val safetyDecision: String? = null,
     val safetyExplanation: String? = null,
-    val isOptionalAction: Boolean = false
+    val isOptionalAction: Boolean = false,
+    val pressEnter: Boolean = false
 )
 
 data class GuardrailResult(
@@ -42,8 +43,12 @@ object ActionGuardrailClassifier {
         "npci.upi", "upi.pin", "pinentry", "netbanking"
     )
 
+    private val messagingPackageHints = listOf(
+        "whatsapp", "telegram", "messaging", "mms", "android.gm", "outlook", "discord", "instagram", "signal"
+    )
+
     private val pinTextRegex = Regex(
-        """\b(upi\s*pin|enter\s*pin|atm\s*pin|mpin|cvv|net\s*banking\s*password|banking\s*password|transaction\s*pin)\b""",
+        """\b(upi\s*pin|enter\s*(?:\d+[-\s]*digit\s*)?upi\s*pin|enter\s*pin|atm\s*pin|mpin|cvv|net\s*banking\s*password|banking\s*password|transaction\s*pin)\b""",
         RegexOption.IGNORE_CASE
     )
 
@@ -72,6 +77,32 @@ object ActionGuardrailClassifier {
         RegexOption.IGNORE_CASE
     )
 
+    fun evaluateWindowSecurity(
+        windowPackage: String,
+        visibleWindowText: String,
+        hasPasswordField: Boolean
+    ): GuardrailResult {
+        val pkgLower = windowPackage.lowercase()
+        if (pinPackageHints.any { pkgLower.contains(it) } ||
+            pinTextRegex.containsMatchIn(visibleWindowText) ||
+            (hasPasswordField && (pkgLower.contains("bank") || pkgLower.contains("upi") || pkgLower.contains("pay") ||
+                visibleWindowText.contains("pin", ignoreCase = true) ||
+                visibleWindowText.contains("cvv", ignoreCase = true) ||
+                visibleWindowText.contains("bank", ignoreCase = true)))
+        ) {
+            return GuardrailResult(
+                decision = GuardrailDecision.YIELD_TO_USER,
+                category = GuardrailCategory.PIN_OR_SECURE_SCREEN,
+                reason = "Sensitive PIN, password, or banking screen detected. Please complete this step manually."
+            )
+        }
+        return GuardrailResult(
+            decision = GuardrailDecision.ALLOW,
+            category = GuardrailCategory.NONE,
+            reason = "Window clear"
+        )
+    }
+
     fun evaluate(ctx: ActionContext, extraPromptsEnabled: Boolean): GuardrailResult {
         val combinedText = listOf(
             ctx.intent,
@@ -99,15 +130,11 @@ object ActionGuardrailClassifier {
         }
 
         val actionLower = ctx.actionName.lowercase()
-        val isTapOrConfirm = actionLower in setOf("click", "long_press", "press_key")
-        val isSubmitType = actionLower == "type" && (
-            ctx.intent.contains("press enter", ignoreCase = true) ||
-                ctx.intent.contains("press_enter", ignoreCase = true) ||
-                ctx.nodeViewId.contains("send", ignoreCase = true) ||
-                ctx.nodeContentDesc.contains("send", ignoreCase = true)
-            )
+        val isTapOrEnterKey = actionLower in setOf("click", "long_press") ||
+            (actionLower == "press_key" && ctx.pressEnter)
+        val isSubmitType = actionLower == "type" && ctx.pressEnter
 
-        if (isTapOrConfirm || isSubmitType) {
+        if (isTapOrEnterKey || isSubmitType) {
             val tapTargetText = listOf(ctx.nodeText, ctx.nodeContentDesc, ctx.nodeViewId, ctx.intent)
                 .joinToString(" ")
 
@@ -127,7 +154,9 @@ object ActionGuardrailClassifier {
                     category = GuardrailCategory.DELETE_OR_RESET,
                     reason = "Confirm delete or reset action: ${ctx.intent}"
                 )
-                sendRegex.containsMatchIn(tapTargetText) -> return GuardrailResult(
+                sendRegex.containsMatchIn(tapTargetText) ||
+                    ((isSubmitType || (actionLower == "press_key" && ctx.pressEnter)) &&
+                        messagingPackageHints.any { pkgLower.contains(it) }) -> return GuardrailResult(
                     decision = GuardrailDecision.REQUIRE_CONFIRMATION,
                     category = GuardrailCategory.SEND_MESSAGE_OR_EMAIL,
                     reason = "Confirm sending message/form: ${ctx.intent}"

@@ -21,11 +21,18 @@ import com.antigravity.mobilecomputer.service.GuardrailDecision
 import com.antigravity.mobilecomputer.service.NodeSnapshot
 import com.antigravity.mobilecomputer.service.PhoneController
 import com.antigravity.mobilecomputer.service.ScreenCaptureResult
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -48,21 +55,33 @@ class AgentOrchestrator(
     private val chatHistoryStore: ChatHistoryStore,
     private val settleDelayMs: Long = 600L
 ) {
-    private val _uiState = MutableStateFlow(
-        AgentUiState(messages = chatHistoryStore.load())
-    )
+    private val runMutex = Mutex()
+
+    private val _uiState = MutableStateFlow(AgentUiState())
     val uiState: StateFlow<AgentUiState> = _uiState.asStateFlow()
 
     @Volatile
     private var stopRequested = false
 
+    @Volatile
+    private var activeRunJob: Job? = null
+
+    suspend fun loadInitialHistory() {
+        val loaded = withContext(Dispatchers.IO) { chatHistoryStore.load() }
+        _uiState.update { state ->
+            if (state.messages.isEmpty()) state.copy(messages = loaded) else state
+        }
+    }
+
     fun stopCurrentRun() {
         stopRequested = true
         confirmationPrompter.hideStatus()
-        _uiState.update { it.copy(isRunning = false, statusText = "Stopped by user") }
+        activeRunJob?.cancel()
+        _uiState.update { it.copy(statusText = "Stopping...") }
     }
 
     fun clearConversation() {
+        if (runMutex.isLocked || _uiState.value.isRunning) return
         chatHistoryStore.clear()
         _uiState.value = AgentUiState()
     }
@@ -74,58 +93,61 @@ class AgentOrchestrator(
     ) {
         val cleanText = text.trim()
         if (cleanText.isEmpty() && attachments.isEmpty()) return
+        if (runMutex.isLocked) return
 
-        stopRequested = false
-        val userMessage = ChatMessage(
-            id = UUID.randomUUID().toString(),
-            role = ChatRole.USER,
-            text = cleanText.ifEmpty { "Analyze attached file(s)." },
-            attachmentNames = attachments.map { it.name }
-        )
-        appendMessage(userMessage)
-
-        val apiKey = settingsStore.getApiKey()
-        if (apiKey.isBlank()) {
-            appendMessage(
-                ChatMessage(
+        runMutex.withLock {
+            coroutineScope {
+                activeRunJob = coroutineContext[Job]
+                stopRequested = false
+                val userMessage = ChatMessage(
                     id = UUID.randomUUID().toString(),
-                    role = ChatRole.ASSISTANT,
-                    text = "Gemini API key is not set yet. Open Settings tab to save your API key."
+                    role = ChatRole.USER,
+                    text = cleanText.ifEmpty { "Analyze attached file(s)." },
+                    attachmentNames = attachments.map { it.name }
                 )
-            )
-            return
-        }
+                appendMessage(userMessage)
 
-        _uiState.update { it.copy(isRunning = true, statusText = "Thinking...", errorMessage = null) }
-
-        try {
-            if (forceScreenControl) {
-                val collectedCards = mutableListOf<ToolExecutionCard>()
-                val summary = runMode2Automation(
-                    goal = cleanText.ifEmpty { "Inspect screen and assist user" },
-                    apiKey = apiKey,
-                    model = settingsStore.getSelectedModel(),
-                    cards = collectedCards
-                )
-                appendMessage(
-                    ChatMessage(
-                        id = UUID.randomUUID().toString(),
-                        role = ChatRole.ASSISTANT,
-                        text = summary,
-                        toolCards = collectedCards
+                val apiKey = withContext(Dispatchers.IO) { settingsStore.getApiKey() }
+                if (apiKey.isBlank()) {
+                    appendMessage(
+                        ChatMessage(
+                            id = UUID.randomUUID().toString(),
+                            role = ChatRole.ASSISTANT,
+                            text = "Gemini API key is not set yet. Open Settings tab to save your API key."
+                        )
                     )
-                )
-            } else {
-                runMode1Conversation(
-                    userText = cleanText.ifEmpty { "Analyze attached file(s)." },
-                    attachments = attachments,
-                    apiKey = apiKey,
-                    model = settingsStore.getSelectedModel()
-                )
+                    return@coroutineScope
+                }
+
+                _uiState.update { it.copy(isRunning = true, statusText = "Thinking...", errorMessage = null) }
+
+                try {
+                    val model = withContext(Dispatchers.IO) { settingsStore.getSelectedModel() }
+                    if (forceScreenControl) {
+                        val collectedCards = mutableListOf<ToolExecutionCard>()
+                        val summary = runMode2Automation(
+                            goal = cleanText.ifEmpty { "Inspect screen and assist user" },
+                            apiKey = apiKey,
+                            model = model,
+                            cards = collectedCards
+                        ).summary
+                        appendAssistant(summary, collectedCards)
+                    } else {
+                        runMode1Conversation(
+                            userText = cleanText.ifEmpty { "Analyze attached file(s)." },
+                            attachments = attachments,
+                            apiKey = apiKey,
+                            model = model
+                        )
+                    }
+                } catch (_: CancellationException) {
+                    appendAssistant("Task stopped by user.", emptyList())
+                } finally {
+                    activeRunJob = null
+                    confirmationPrompter.hideStatus()
+                    _uiState.update { it.copy(isRunning = false, statusText = "Ready") }
+                }
             }
-        } finally {
-            confirmationPrompter.hideStatus()
-            _uiState.update { it.copy(isRunning = false, statusText = "Ready") }
         }
     }
 
@@ -135,7 +157,8 @@ class AgentOrchestrator(
         apiKey: String,
         model: String
     ) {
-        var prevId = _uiState.value.currentInteractionId
+        val lastSettledId = _uiState.value.currentInteractionId
+        var turnPrevId = lastSettledId
         val accumulatedCards = mutableListOf<ToolExecutionCard>()
         var pendingResults = emptyList<FunctionResultPayload>()
         var currentInput: String? = userText
@@ -152,24 +175,37 @@ class AgentOrchestrator(
                 inputText = currentInput,
                 attachments = currentAttachments,
                 functionResults = pendingResults,
-                previousInteractionId = prevId,
+                previousInteractionId = turnPrevId,
                 systemInstruction = MODE1_SYSTEM_INSTRUCTION
             )
             val result = gateway.createInteraction(apiKey, reqJson)
             val response = result.getOrElse { err ->
+                // Preserve lastSettledId without overwriting with an unresolved requires_action ID
                 appendAssistant("Error: ${err.message ?: "Request failed"}", accumulatedCards)
                 return
             }
 
-            prevId = response.id.ifBlank { prevId }
-            _uiState.update { it.copy(currentInteractionId = prevId) }
+            val statusLower = response.status.lowercase()
             accumulatedCards.addAll(response.toolCards)
 
+            if (statusLower in FAILED_STATUSES) {
+                appendAssistant(
+                    "Gemini interaction ${response.status}: ${response.outputText ?: "The request could not be completed."}",
+                    accumulatedCards
+                )
+                return
+            }
+
             if (response.functionCalls.isEmpty()) {
+                val settledId = response.id.ifBlank { turnPrevId }
+                _uiState.update { it.copy(currentInteractionId = settledId) }
                 val replyText = response.outputText?.ifBlank { "Done." } ?: "Done."
                 appendAssistant(replyText, accumulatedCards)
                 return
             }
+
+            // Hold intermediate turnPrevId locally only; do NOT commit to _uiState until turn settles
+            turnPrevId = response.id.ifBlank { turnPrevId }
 
             val nextResults = mutableListOf<FunctionResultPayload>()
             for (fc in response.functionCalls) {
@@ -179,7 +215,14 @@ class AgentOrchestrator(
                 }
                 _uiState.update { it.copy(statusText = "Running ${fc.name}...") }
                 val execResult = executeMode1Function(fc, apiKey, model, accumulatedCards)
-                nextResults.add(execResult)
+                if (stopRequested) {
+                    appendAssistant(
+                        execResult.abortNotice ?: "Task stopped by user.",
+                        accumulatedCards
+                    )
+                    return
+                }
+                nextResults.add(execResult.payload)
             }
 
             pendingResults = nextResults
@@ -190,124 +233,149 @@ class AgentOrchestrator(
         appendAssistant("Stopped after reaching the tool-calling round limit.", accumulatedCards)
     }
 
+    private data class Mode1ExecResult(
+        val payload: FunctionResultPayload,
+        val abortNotice: String? = null
+    )
+
     private suspend fun executeMode1Function(
         fc: FunctionCallInfo,
         apiKey: String,
         model: String,
         cards: MutableList<ToolExecutionCard>
-    ): FunctionResultPayload {
+    ): Mode1ExecResult {
         val args = fc.arguments
+        val extraPrompts = withContext(Dispatchers.IO) { settingsStore.isExtraPromptsEnabled() }
         return try {
             when (fc.name) {
                 "get_device_health" -> {
-                    val snap = deviceTools.getDeviceHealth()
+                    val snap = withContext(Dispatchers.IO) { deviceTools.getDeviceHealth() }
                     cards.add(ToolExecutionCard("Device Health", "${snap.batteryPercent}% (${snap.batteryHealth}, ${snap.temperatureCelsius}°C)"))
-                    FunctionResultPayload(fc.id, fc.name, snap.toJson().toString())
+                    Mode1ExecResult(FunctionResultPayload(fc.id, fc.name, snap.toJson().toString()))
                 }
                 "get_storage_and_ram" -> {
-                    val snap = deviceTools.getStorageAndRam()
+                    val snap = withContext(Dispatchers.IO) { deviceTools.getStorageAndRam() }
                     cards.add(ToolExecutionCard("Storage & RAM", "${snap.storageFreeMb / 1024}GB storage free, ${snap.ramFreeMb}MB RAM free"))
-                    FunctionResultPayload(fc.id, fc.name, snap.toJson().toString())
+                    Mode1ExecResult(FunctionResultPayload(fc.id, fc.name, snap.toJson().toString()))
                 }
                 "get_network_status" -> {
-                    val snap = deviceTools.getNetworkStatus()
+                    val snap = withContext(Dispatchers.IO) { deviceTools.getNetworkStatus() }
                     cards.add(ToolExecutionCard("Network", "${snap.transport} (${if (snap.hasValidatedInternet) "Online" else "No Internet"})"))
-                    FunctionResultPayload(fc.id, fc.name, snap.toJson().toString())
+                    Mode1ExecResult(FunctionResultPayload(fc.id, fc.name, snap.toJson().toString()))
                 }
                 "list_installed_apps" -> {
                     val filter = args["filter"] as? String
-                    val apps = deviceTools.listInstalledApps(filter).take(80)
+                    val apps = withContext(Dispatchers.IO) { deviceTools.listInstalledApps(filter).take(80) }
                     cards.add(ToolExecutionCard("Installed Apps", "Found ${apps.size} app(s)"))
                     val json = JSONObject().put("apps", DeviceDiagnosticsProvider.appsToJsonArray(apps)).toString()
-                    FunctionResultPayload(fc.id, fc.name, json)
+                    Mode1ExecResult(FunctionResultPayload(fc.id, fc.name, json))
                 }
                 "open_app" -> {
                     val target = (args["app_name_or_package"] as? String).orEmpty()
                     val gate = ActionGuardrailClassifier.evaluate(
                         ActionContext(actionName = "open_app", intent = "Open app $target", isOptionalAction = true),
-                        settingsStore.isExtraPromptsEnabled()
+                        extraPrompts
                     )
                     if (gate.decision == GuardrailDecision.REQUIRE_CONFIRMATION &&
                         !confirmationPrompter.confirmAction("Open App", "Allow opening '$target'?", gate.category)
                     ) {
                         cards.add(ToolExecutionCard("Open App", "Cancelled by user", isError = true))
-                        return FunctionResultPayload(fc.id, fc.name, """{"opened":false,"reason":"User cancelled"}""", isError = true)
+                        return Mode1ExecResult(FunctionResultPayload(fc.id, fc.name, """{"opened":false,"reason":"User cancelled"}""", isError = true))
                     }
-                    val ok = deviceTools.openApp(target)
+                    val ok = withContext(Dispatchers.IO) { deviceTools.openApp(target) }
                     cards.add(ToolExecutionCard("Open App", if (ok) "Opened $target" else "Could not find $target", isError = !ok))
-                    FunctionResultPayload(fc.id, fc.name, JSONObject().put("opened", ok).put("target", target).toString(), isError = !ok)
+                    Mode1ExecResult(FunctionResultPayload(fc.id, fc.name, JSONObject().put("opened", ok).put("target", target).toString(), isError = !ok))
                 }
                 "open_settings_page" -> {
                     val page = (args["page"] as? String).orEmpty()
                     val gate = ActionGuardrailClassifier.evaluate(
                         ActionContext(actionName = "open_settings_page", intent = "Open Settings: $page", isOptionalAction = true),
-                        settingsStore.isExtraPromptsEnabled()
+                        extraPrompts
                     )
                     if (gate.decision == GuardrailDecision.REQUIRE_CONFIRMATION &&
                         !confirmationPrompter.confirmAction("Open Settings", "Open Android Settings ($page)?", gate.category)
                     ) {
-                        return FunctionResultPayload(fc.id, fc.name, """{"opened":false,"reason":"User cancelled"}""", isError = true)
+                        return Mode1ExecResult(FunctionResultPayload(fc.id, fc.name, """{"opened":false,"reason":"User cancelled"}""", isError = true))
                     }
-                    val ok = deviceTools.openSettingsPage(page)
+                    val ok = withContext(Dispatchers.IO) { deviceTools.openSettingsPage(page) }
                     cards.add(ToolExecutionCard("Settings", "Opened $page settings"))
-                    FunctionResultPayload(fc.id, fc.name, JSONObject().put("opened", ok).put("page", page).toString())
+                    Mode1ExecResult(FunctionResultPayload(fc.id, fc.name, JSONObject().put("opened", ok).put("page", page).toString()))
                 }
                 "list_workspace_files" -> {
-                    val files = workspaceStorage.listFiles()
+                    val files = withContext(Dispatchers.IO) { workspaceStorage.listFiles() }
                     cards.add(ToolExecutionCard("Workspace Files", "${files.size} file(s)"))
                     val arr = JSONArray()
                     files.forEach { f ->
                         arr.put(JSONObject().put("name", f.name).put("size_bytes", f.sizeBytes))
                     }
-                    FunctionResultPayload(fc.id, fc.name, JSONObject().put("files", arr).toString())
+                    Mode1ExecResult(FunctionResultPayload(fc.id, fc.name, JSONObject().put("files", arr).toString()))
                 }
                 "read_workspace_file" -> {
                     val filename = (args["filename"] as? String).orEmpty()
-                    val text = workspaceStorage.readText(filename)
+                    val text = withContext(Dispatchers.IO) { workspaceStorage.readText(filename) }
                     cards.add(ToolExecutionCard("Read File", filename))
-                    FunctionResultPayload(fc.id, fc.name, JSONObject().put("filename", filename).put("content", text).toString())
+                    Mode1ExecResult(FunctionResultPayload(fc.id, fc.name, JSONObject().put("filename", filename).put("content", text).toString()))
                 }
                 "save_workspace_file" -> {
                     val filename = (args["filename"] as? String).orEmpty()
                     val content = (args["content"] as? String).orEmpty()
-                    val isOverwrite = workspaceStorage.exists(filename)
+                    val isOverwrite = withContext(Dispatchers.IO) { workspaceStorage.exists(filename) }
                     if (isOverwrite) {
                         val gate = ActionGuardrailClassifier.evaluate(
                             ActionContext(actionName = "workspace_overwrite", intent = "Overwrite $filename", isOptionalAction = true),
-                            settingsStore.isExtraPromptsEnabled()
+                            extraPrompts
                         )
                         if (gate.decision == GuardrailDecision.REQUIRE_CONFIRMATION &&
                             !confirmationPrompter.confirmAction("Overwrite File", "Overwrite existing '$filename'?", gate.category)
                         ) {
-                            return FunctionResultPayload(fc.id, fc.name, """{"saved":false,"reason":"User cancelled overwrite"}""", isError = true)
+                            return Mode1ExecResult(FunctionResultPayload(fc.id, fc.name, """{"saved":false,"reason":"User cancelled overwrite"}""", isError = true))
                         }
                     }
-                    val info = workspaceStorage.writeText(filename, content)
+                    val info = withContext(Dispatchers.IO) { workspaceStorage.writeText(filename, content) }
                     cards.add(ToolExecutionCard("Saved File", "${info.name} (${info.sizeBytes} bytes)"))
-                    FunctionResultPayload(fc.id, fc.name, JSONObject().put("saved", true).put("filename", info.name).put("size_bytes", info.sizeBytes).toString())
+                    Mode1ExecResult(FunctionResultPayload(fc.id, fc.name, JSONObject().put("saved", true).put("filename", info.name).put("size_bytes", info.sizeBytes).toString()))
                 }
                 "run_ui_automation" -> {
                     val goal = (args["goal"] as? String).orEmpty().ifBlank { "Control phone screen" }
-                    val summary = runMode2Automation(goal, apiKey, model, cards)
-                    FunctionResultPayload(fc.id, fc.name, JSONObject().put("automation_summary", summary).toString())
+                    val mode2 = runMode2Automation(goal, apiKey, model, cards)
+                    if (mode2.abortedByUserOrGuardrail) {
+                        stopRequested = true
+                    }
+                    Mode1ExecResult(
+                        payload = FunctionResultPayload(fc.id, fc.name, JSONObject().put("automation_summary", mode2.summary).toString()),
+                        abortNotice = if (mode2.abortedByUserOrGuardrail) mode2.summary else null
+                    )
                 }
-                else -> FunctionResultPayload(fc.id, fc.name, """{"error":"Unknown function"}""", isError = true)
+                else -> Mode1ExecResult(FunctionResultPayload(fc.id, fc.name, """{"error":"Unknown function"}""", isError = true))
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             cards.add(ToolExecutionCard(fc.name, e.message ?: "Error", isError = true))
-            FunctionResultPayload(fc.id, fc.name, JSONObject().put("error", e.message ?: "Tool failure").toString(), isError = true)
+            Mode1ExecResult(FunctionResultPayload(fc.id, fc.name, JSONObject().put("error", e.message ?: "Tool failure").toString(), isError = true))
         }
     }
+
+    private data class Mode2Outcome(
+        val summary: String,
+        val abortedByUserOrGuardrail: Boolean = false
+    )
 
     private suspend fun runMode2Automation(
         goal: String,
         apiKey: String,
         model: String,
         cards: MutableList<ToolExecutionCard>
-    ): String {
+    ): Mode2Outcome {
         if (!phoneController.isAccessibilityEnabled()) {
             cards.add(ToolExecutionCard("Screen Control", "Accessibility Service is OFF", isError = true))
-            return "Accessibility Service is disabled. Please enable 'Gemini Computer Screen Control' in Settings first."
+            return Mode2Outcome("Accessibility Service is disabled. Please enable 'Gemini Computer Screen Control' in Settings first.")
+        }
+
+        // Pre-capture window security scan BEFORE taking or uploading any screenshot
+        checkWindowPinSecurity()?.let { pinReason ->
+            cards.add(ToolExecutionCard("PIN / Secure Screen", pinReason, isError = true))
+            return Mode2Outcome(pinReason, abortedByUserOrGuardrail = true)
         }
 
         confirmationPrompter.showStatus("Controlling screen...") { stopCurrentRun() }
@@ -318,11 +386,11 @@ class AgentOrchestrator(
                 is ScreenCaptureResult.Success -> initialCapture
                 is ScreenCaptureResult.ProtectedOrBlocked -> {
                     cards.add(ToolExecutionCard("Protected Screen", initialCapture.reason, isError = true))
-                    return "Stopped on protected screen (FLAG_SECURE): ${initialCapture.reason}"
+                    return Mode2Outcome("Stopped on protected screen (FLAG_SECURE): ${initialCapture.reason}", abortedByUserOrGuardrail = true)
                 }
                 is ScreenCaptureResult.Error -> {
                     cards.add(ToolExecutionCard("Capture Error", initialCapture.message, isError = true))
-                    return "Could not capture phone screen: ${initialCapture.message}"
+                    return Mode2Outcome("Could not capture phone screen: ${initialCapture.message}")
                 }
             }
 
@@ -334,7 +402,7 @@ class AgentOrchestrator(
             var pendingResults = emptyList<FunctionResultPayload>()
 
             for (step in 1..MAX_MODE2_STEPS) {
-                if (stopRequested) return "Automation stopped by user."
+                if (stopRequested) return Mode2Outcome("Automation stopped by user.", abortedByUserOrGuardrail = true)
 
                 _uiState.update { it.copy(statusText = "Screen step $step/$MAX_MODE2_STEPS...") }
                 confirmationPrompter.showStatus("Step $step/$MAX_MODE2_STEPS") { stopCurrentRun() }
@@ -349,71 +417,96 @@ class AgentOrchestrator(
                 )
                 val res = gateway.createInteraction(apiKey, reqJson).getOrElse { err ->
                     cards.add(ToolExecutionCard("Automation Error", err.message ?: "API error", isError = true))
-                    return "Screen automation failed: ${err.message}"
+                    return Mode2Outcome("Screen automation failed: ${err.message}")
+                }
+
+                val statusLower = res.status.lowercase()
+                cards.addAll(res.toolCards)
+
+                if (statusLower in FAILED_STATUSES) {
+                    return Mode2Outcome("Screen automation failed (status: ${res.status}): ${res.outputText ?: "Unknown error"}")
                 }
 
                 prevInteractionId = res.id.ifBlank { prevInteractionId }
-                cards.addAll(res.toolCards)
 
                 if (res.functionCalls.isEmpty()) {
-                    return res.outputText?.ifBlank { "Screen task completed." } ?: "Screen task completed."
+                    return Mode2Outcome(res.outputText?.ifBlank { "Screen task completed." } ?: "Screen task completed.")
                 }
 
-                val resultsForTurn = mutableListOf<FunctionResultPayload>()
+                val extraPrompts = withContext(Dispatchers.IO) { settingsStore.isExtraPromptsEnabled() }
+                val executedActions = mutableListOf<Triple<FunctionCallInfo, String, Boolean>>()
+
                 for (fc in res.functionCalls) {
-                    if (stopRequested) return "Automation stopped by user."
+                    if (stopRequested) return Mode2Outcome("Automation stopped by user.", abortedByUserOrGuardrail = true)
 
                     if (fc.name == "yield_to_user") {
                         val reason = (fc.arguments["reason"] as? String).orEmpty().ifBlank {
                             "Manual input needed from user."
                         }
                         cards.add(ToolExecutionCard("Yielded to User", reason))
-                        return "Paused for user action: $reason"
+                        return Mode2Outcome("Paused for user action: $reason", abortedByUserOrGuardrail = true)
                     }
 
-                    val outcome = executeMode2ActionWithGuardrail(fc, currentWidth, currentHeight, cards)
+                    val outcome = executeMode2ActionWithGuardrail(fc, currentWidth, currentHeight, extraPrompts, cards)
                     if (outcome.abortMessage != null) {
-                        return outcome.abortMessage
+                        return Mode2Outcome(outcome.abortMessage, abortedByUserOrGuardrail = true)
                     }
-
-                    if (settleDelayMs > 0) delay(settleDelayMs)
-                    if (stopRequested) return "Automation stopped by user."
-
-                    val freshCapture = phoneController.captureScreen()
-                    val freshSuccess = when (freshCapture) {
-                        is ScreenCaptureResult.Success -> freshCapture
-                        is ScreenCaptureResult.ProtectedOrBlocked -> {
-                            cards.add(ToolExecutionCard("Protected Screen", freshCapture.reason, isError = true))
-                            return "Stopped on protected screen (FLAG_SECURE): ${freshCapture.reason}"
-                        }
-                        is ScreenCaptureResult.Error -> {
-                            cards.add(ToolExecutionCard("Capture Error", freshCapture.message, isError = true))
-                            return "Screen capture failed after action: ${freshCapture.message}"
-                        }
-                    }
-                    currentWidth = freshSuccess.width
-                    currentHeight = freshSuccess.height
-
-                    resultsForTurn.add(
-                        FunctionResultPayload(
-                            callId = fc.id,
-                            name = fc.name,
-                            resultJson = outcome.resultJson,
-                            screenshotBase64Png = freshSuccess.base64Png,
-                            isError = outcome.isError
-                        )
-                    )
+                    executedActions.add(Triple(fc, outcome.resultJson, outcome.isError))
                 }
 
-                pendingResults = resultsForTurn
+                if (settleDelayMs > 0) delay(settleDelayMs)
+                if (stopRequested) return Mode2Outcome("Automation stopped by user.", abortedByUserOrGuardrail = true)
+
+                // Re-scan active window BEFORE capturing next screenshot
+                checkWindowPinSecurity()?.let { pinReason ->
+                    cards.add(ToolExecutionCard("PIN / Secure Screen", pinReason, isError = true))
+                    return Mode2Outcome(pinReason, abortedByUserOrGuardrail = true)
+                }
+
+                val freshCapture = phoneController.captureScreen()
+                val freshSuccess = when (freshCapture) {
+                    is ScreenCaptureResult.Success -> freshCapture
+                    is ScreenCaptureResult.ProtectedOrBlocked -> {
+                        cards.add(ToolExecutionCard("Protected Screen", freshCapture.reason, isError = true))
+                        return Mode2Outcome("Stopped on protected screen (FLAG_SECURE): ${freshCapture.reason}", abortedByUserOrGuardrail = true)
+                    }
+                    is ScreenCaptureResult.Error -> {
+                        cards.add(ToolExecutionCard("Capture Error", freshCapture.message, isError = true))
+                        return Mode2Outcome("Screen capture failed after action: ${freshCapture.message}")
+                    }
+                }
+                currentWidth = freshSuccess.width
+                currentHeight = freshSuccess.height
+
+                // Attach fresh screenshot cleanly on the final result in the batch
+                pendingResults = executedActions.mapIndexed { idx, (fc, resJson, isErr) ->
+                    FunctionResultPayload(
+                        callId = fc.id,
+                        name = fc.name,
+                        resultJson = resJson,
+                        screenshotBase64Png = if (idx == executedActions.lastIndex) freshSuccess.base64Png else null,
+                        isError = isErr
+                    )
+                }
                 nextGoal = null
                 nextShot = null
             }
 
-            "Stopped after reaching the $MAX_MODE2_STEPS-step safety limit."
+            Mode2Outcome("Stopped after reaching the $MAX_MODE2_STEPS-step safety limit.")
         } finally {
             confirmationPrompter.hideStatus()
         }
+    }
+
+    private fun checkWindowPinSecurity(): String? {
+        val (windowSummary, hasPassword) = phoneController.scanWindowSecurity()
+        val windowPackage = windowSummary.substringBefore(' ').trim()
+        val res = ActionGuardrailClassifier.evaluateWindowSecurity(
+            windowPackage = windowPackage,
+            visibleWindowText = windowSummary,
+            hasPasswordField = hasPassword
+        )
+        return if (res.decision == GuardrailDecision.YIELD_TO_USER) res.reason else null
     }
 
     private data class ActionExecOutcome(
@@ -426,6 +519,7 @@ class AgentOrchestrator(
         fc: FunctionCallInfo,
         screenWidth: Int,
         screenHeight: Int,
+        extraPromptsEnabled: Boolean,
         cards: MutableList<ToolExecutionCard>
     ): ActionExecOutcome {
         val args = fc.arguments
@@ -435,39 +529,38 @@ class AgentOrchestrator(
 
         var px = 0f
         var py = 0f
-        var hitNode = NodeSnapshot()
-
-        if (fc.name == "click" || fc.name == "long_press") {
-            val normX = (args["x"] as? Number)?.toInt() ?: 0
-            val normY = (args["y"] as? Number)?.toInt() ?: 0
-            val pt = CoordinateScaler.denormalize(normX, normY, screenWidth, screenHeight)
-            px = pt.x
-            py = pt.y
-            hitNode = phoneController.hitTestNode(px, py)
-        } else {
-            hitNode = phoneController.hitTestNode(screenWidth / 2f, screenHeight / 2f)
+        val hitNode: NodeSnapshot = when (fc.name) {
+            "click", "long_press" -> {
+                val normX = (args["x"] as? Number)?.toInt() ?: 0
+                val normY = (args["y"] as? Number)?.toInt() ?: 0
+                val pt = CoordinateScaler.denormalize(normX, normY, screenWidth, screenHeight)
+                px = pt.x
+                py = pt.y
+                phoneController.hitTestNode(px, py)
+            }
+            "type", "press_key" -> phoneController.hitTestFocusedNode()
+            else -> NodeSnapshot()
         }
 
         val pressEnterFlag = (args["press_enter"] as? Boolean) ?: false
-        val enrichedIntent = if (fc.name == "type" && pressEnterFlag) {
-            "$intent (press_enter)"
-        } else {
-            intent
-        }
+        val keyArg = (args["key"] as? String).orEmpty().uppercase()
+        val isEnterSubmit = (fc.name == "type" && pressEnterFlag) ||
+            (fc.name == "press_key" && keyArg in setOf("ENTER", "RETURN", "KEYCODE_ENTER"))
 
         val guardrail = ActionGuardrailClassifier.evaluate(
             ActionContext(
                 actionName = fc.name,
-                intent = enrichedIntent,
+                intent = intent,
                 nodeText = hitNode.text,
                 nodeContentDesc = hitNode.contentDescription,
                 nodeViewId = hitNode.viewIdResourceName,
                 windowPackage = hitNode.windowPackage,
                 safetyDecision = safetyDecision,
                 safetyExplanation = safetyExplanation,
-                isOptionalAction = false
+                isOptionalAction = (fc.name == "open_app"),
+                pressEnter = isEnterSubmit
             ),
-            extraPromptsEnabled = settingsStore.isExtraPromptsEnabled()
+            extraPromptsEnabled = extraPromptsEnabled
         )
 
         if (guardrail.decision == GuardrailDecision.YIELD_TO_USER) {
@@ -508,12 +601,12 @@ class AgentOrchestrator(
         when (fc.name) {
             "open_app" -> {
                 val appName = (args["app_name"] as? String).orEmpty()
-                ok = deviceTools.openApp(appName)
+                ok = withContext(Dispatchers.IO) { deviceTools.openApp(appName) }
                 resultObj.put("opened", ok).put("app_name", appName)
                 cards.add(ToolExecutionCard("Open App", appName, isError = !ok))
             }
             "list_apps" -> {
-                val apps = deviceTools.listInstalledApps().take(80)
+                val apps = withContext(Dispatchers.IO) { deviceTools.listInstalledApps().take(80) }
                 resultObj.put("apps", DeviceDiagnosticsProvider.appsToJsonArray(apps))
                 cards.add(ToolExecutionCard("List Apps", "${apps.size} app(s)"))
             }
@@ -575,7 +668,7 @@ class AgentOrchestrator(
         return ActionExecOutcome(resultJson = resultObj.toString(), isError = !ok)
     }
 
-    private fun appendAssistant(text: String, cards: List<ToolExecutionCard>) {
+    private suspend fun appendAssistant(text: String, cards: List<ToolExecutionCard>) {
         appendMessage(
             ChatMessage(
                 id = UUID.randomUUID().toString(),
@@ -586,17 +679,18 @@ class AgentOrchestrator(
         )
     }
 
-    private fun appendMessage(msg: ChatMessage) {
-        _uiState.update { state ->
-            val updated = state.messages + msg
+    private suspend fun appendMessage(msg: ChatMessage) {
+        val updated = (_uiState.value.messages + msg)
+        _uiState.update { it.copy(messages = updated) }
+        withContext(Dispatchers.IO) {
             chatHistoryStore.save(updated)
-            state.copy(messages = updated)
         }
     }
 
     companion object {
         const val MAX_MODE1_ROUNDS = 8
         const val MAX_MODE2_STEPS = 20
+        private val FAILED_STATUSES = setOf("failed", "cancelled", "incomplete")
 
         private val MODE1_SYSTEM_INSTRUCTION = """
             You are Gemini Mobile Computer, a helpful Android 14 AI assistant and device companion.

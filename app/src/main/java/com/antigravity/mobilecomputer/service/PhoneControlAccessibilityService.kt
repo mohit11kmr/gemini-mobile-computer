@@ -9,16 +9,23 @@ import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Base64
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
 
 class PhoneControlAccessibilityService : AccessibilityService() {
+
+    @Volatile
+    private var lastScreenshotAtMs: Long = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -30,7 +37,7 @@ class PhoneControlAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        // No persistent speech/feedback streams held
+        // No persistent feedback streams held
     }
 
     override fun onDestroy() {
@@ -40,78 +47,112 @@ class PhoneControlAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    suspend fun captureScreenInternal(): ScreenCaptureResult = suspendCancellableCoroutine { cont ->
-        val activePkg = rootInActiveWindow?.packageName?.toString().orEmpty()
-        takeScreenshot(
-            Display.DEFAULT_DISPLAY,
-            mainExecutor,
-            object : TakeScreenshotCallback {
-                override fun onSuccess(screenshot: ScreenshotResult) {
-                    var hardwareBitmap: Bitmap? = null
-                    var softwareBitmap: Bitmap? = null
-                    var scaledBitmap: Bitmap? = null
-                    try {
-                        screenshot.hardwareBuffer.use { buffer ->
-                            hardwareBitmap = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
-                        }
-                        val hw = hardwareBitmap
-                        if (hw == null) {
-                            if (cont.isActive) cont.resume(ScreenCaptureResult.Error("Failed to wrap screenshot buffer"))
-                            return
-                        }
-                        val srcWidth = hw.width
-                        val srcHeight = hw.height
-                        softwareBitmap = hw.copy(Bitmap.Config.ARGB_8888, false)
-                        val sw = softwareBitmap
-                        if (sw == null) {
-                            if (cont.isActive) cont.resume(ScreenCaptureResult.Error("Failed to copy screenshot bitmap"))
-                            return
-                        }
-                        val targetSize = CoordinateScaler.scaledBitmapSize(srcWidth, srcHeight, 1280)
-                        val bitmapToEncode = if (targetSize.width != srcWidth || targetSize.height != srcHeight) {
-                            scaledBitmap = Bitmap.createScaledBitmap(sw, targetSize.width, targetSize.height, true)
-                            scaledBitmap!!
-                        } else {
-                            sw
-                        }
-                        val out = ByteArrayOutputStream()
-                        bitmapToEncode.compress(Bitmap.CompressFormat.PNG, 100, out)
-                        val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-                        if (cont.isActive) {
-                            cont.resume(
-                                ScreenCaptureResult.Success(
-                                    base64Png = b64,
-                                    width = srcWidth,
-                                    height = srcHeight,
-                                    activePackage = activePkg
-                                )
-                            )
-                        }
-                    } catch (e: Exception) {
-                        if (cont.isActive) {
-                            cont.resume(ScreenCaptureResult.Error(e.message ?: "Screenshot processing failed"))
-                        }
-                    } finally {
-                        scaledBitmap?.recycle()
-                        softwareBitmap?.recycle()
-                        hardwareBitmap?.recycle()
-                    }
-                }
+    suspend fun captureScreenInternal(): ScreenCaptureResult {
+        val elapsed = SystemClock.elapsedRealtime() - lastScreenshotAtMs
+        if (elapsed in 0 until MIN_SCREENSHOT_INTERVAL_MS) {
+            delay(MIN_SCREENSHOT_INTERVAL_MS - elapsed)
+        }
+        val firstAttempt = takeScreenshotOnce()
+        if (firstAttempt is ScreenCaptureResult.Error && firstAttempt.message.contains("code $ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT")) {
+            delay(MIN_SCREENSHOT_INTERVAL_MS)
+            return takeScreenshotOnce()
+        }
+        return firstAttempt
+    }
 
-                override fun onFailure(errorCode: Int) {
-                    if (!cont.isActive) return
-                    if (errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) {
-                        cont.resume(
+    private sealed class RawCaptureOutcome {
+        data class BitmapReady(val bitmap: Bitmap, val srcWidth: Int, val srcHeight: Int, val activePackage: String) : RawCaptureOutcome()
+        data class Failed(val result: ScreenCaptureResult) : RawCaptureOutcome()
+    }
+
+    private suspend fun takeScreenshotOnce(): ScreenCaptureResult {
+        val raw = suspendCancellableCoroutine<RawCaptureOutcome> { cont ->
+            val activePkg = rootInActiveWindow?.packageName?.toString().orEmpty()
+            lastScreenshotAtMs = SystemClock.elapsedRealtime()
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        var hardwareBitmap: Bitmap? = null
+                        try {
+                            screenshot.hardwareBuffer.use { buffer ->
+                                hardwareBitmap = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                            }
+                            val hw = hardwareBitmap
+                            if (hw == null) {
+                                if (cont.isActive) {
+                                    cont.resume(RawCaptureOutcome.Failed(ScreenCaptureResult.Error("Failed to wrap screenshot buffer")))
+                                }
+                                return
+                            }
+                            val srcWidth = hw.width
+                            val srcHeight = hw.height
+                            val softwareCopy = hw.copy(Bitmap.Config.ARGB_8888, false)
+                            if (softwareCopy == null) {
+                                if (cont.isActive) {
+                                    cont.resume(RawCaptureOutcome.Failed(ScreenCaptureResult.Error("Failed to copy screenshot bitmap")))
+                                }
+                                return
+                            }
+                            if (cont.isActive) {
+                                cont.resume(RawCaptureOutcome.BitmapReady(softwareCopy, srcWidth, srcHeight, activePkg))
+                            } else {
+                                softwareCopy.recycle()
+                            }
+                        } catch (e: Exception) {
+                            if (cont.isActive) {
+                                cont.resume(RawCaptureOutcome.Failed(ScreenCaptureResult.Error(e.message ?: "Screenshot processing failed")))
+                            }
+                        } finally {
+                            hardwareBitmap?.recycle()
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        if (!cont.isActive) return
+                        val failure = if (errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) {
                             ScreenCaptureResult.ProtectedOrBlocked(
                                 "Protected screen (FLAG_SECURE) detected. Automation paused so you can handle this screen manually."
                             )
-                        )
-                    } else {
-                        cont.resume(ScreenCaptureResult.Error("Screenshot capture failed (code $errorCode)"))
+                        } else {
+                            ScreenCaptureResult.Error("Screenshot capture failed (code $errorCode)")
+                        }
+                        cont.resume(RawCaptureOutcome.Failed(failure))
                     }
                 }
+            )
+        }
+
+        return when (raw) {
+            is RawCaptureOutcome.Failed -> raw.result
+            is RawCaptureOutcome.BitmapReady -> withContext(Dispatchers.Default) {
+                var scaledBitmap: Bitmap? = null
+                try {
+                    val targetSize = CoordinateScaler.scaledBitmapSize(raw.srcWidth, raw.srcHeight, 1280)
+                    val bitmapToEncode = if (targetSize.width != raw.srcWidth || targetSize.height != raw.srcHeight) {
+                        scaledBitmap = Bitmap.createScaledBitmap(raw.bitmap, targetSize.width, targetSize.height, true)
+                        scaledBitmap!!
+                    } else {
+                        raw.bitmap
+                    }
+                    val out = ByteArrayOutputStream()
+                    bitmapToEncode.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                    ScreenCaptureResult.Success(
+                        base64Png = b64,
+                        width = raw.srcWidth,
+                        height = raw.srcHeight,
+                        activePackage = raw.activePackage
+                    )
+                } catch (e: Exception) {
+                    ScreenCaptureResult.Error(e.message ?: "Bitmap encoding failed")
+                } finally {
+                    scaledBitmap?.recycle()
+                    raw.bitmap.recycle()
+                }
             }
-        )
+        }
     }
 
     fun hitTestNodeInternal(px: Float, py: Float): NodeSnapshot {
@@ -151,6 +192,48 @@ class PhoneControlAccessibilityService : AccessibilityService() {
         )
     }
 
+    fun hitTestFocusedNodeInternal(): NodeSnapshot {
+        val root = rootInActiveWindow ?: return NodeSnapshot()
+        val pkg = root.packageName?.toString().orEmpty()
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: findFirstEditable(root)
+            ?: root
+        return NodeSnapshot(
+            text = focused.text?.toString().orEmpty(),
+            contentDescription = focused.contentDescription?.toString().orEmpty(),
+            viewIdResourceName = focused.viewIdResourceName.orEmpty(),
+            windowPackage = pkg
+        )
+    }
+
+    fun scanWindowSecurityInternal(): Pair<String, Boolean> {
+        val root = rootInActiveWindow ?: return "" to false
+        val pkg = root.packageName?.toString().orEmpty()
+        val textParts = mutableListOf<String>()
+        var hasPassword = false
+        var visited = 0
+
+        fun visit(node: AccessibilityNodeInfo) {
+            if (visited >= 150) return
+            visited++
+            if (node.isPassword) {
+                hasPassword = true
+            }
+            val t = node.text?.toString()?.trim().orEmpty()
+            if (t.isNotEmpty()) textParts.add(t)
+            val d = node.contentDescription?.toString()?.trim().orEmpty()
+            if (d.isNotEmpty()) textParts.add(d)
+            for (i in 0 until node.childCount) {
+                if (visited >= 150) break
+                node.getChild(i)?.let { visit(it) }
+            }
+        }
+
+        visit(root)
+        val combined = if (textParts.isEmpty()) pkg else "$pkg ${textParts.joinToString(" ")}"
+        return combined to hasPassword
+    }
+
     suspend fun performClickInternal(px: Float, py: Float): Boolean {
         val path = Path().apply { moveTo(px, py) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
@@ -186,6 +269,7 @@ class PhoneControlAccessibilityService : AccessibilityService() {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             if (clipboard != null) {
                 clipboard.setPrimaryClip(ClipData.newPlainText("gemini_input", text))
+                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                 typed = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
             }
         }
@@ -232,6 +316,8 @@ class PhoneControlAccessibilityService : AccessibilityService() {
         }
 
     companion object {
+        private const val MIN_SCREENSHOT_INTERVAL_MS = 1100L
+
         @Volatile
         var instance: PhoneControlAccessibilityService? = null
             private set
@@ -267,6 +353,14 @@ class AndroidPhoneController(private val context: Context) : PhoneController {
         return PhoneControlAccessibilityService.instance?.hitTestNodeInternal(px, py) ?: NodeSnapshot()
     }
 
+    override fun hitTestFocusedNode(): NodeSnapshot {
+        return PhoneControlAccessibilityService.instance?.hitTestFocusedNodeInternal() ?: NodeSnapshot()
+    }
+
+    override fun scanWindowSecurity(): Pair<String, Boolean> {
+        return PhoneControlAccessibilityService.instance?.scanWindowSecurityInternal() ?: ("" to false)
+    }
+
     override suspend fun performClick(px: Float, py: Float): Boolean {
         return PhoneControlAccessibilityService.instance?.performClickInternal(px, py) ?: false
     }
@@ -291,11 +385,11 @@ class AndroidPhoneController(private val context: Context) : PhoneController {
     override fun performGlobalKey(key: String): Boolean {
         val svc = PhoneControlAccessibilityService.instance ?: return false
         return when (key.trim().uppercase()) {
-            "HOME" -> svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-            "BACK" -> svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-            "RECENTS", "APP_SWITCH" -> svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
+            "HOME", "KEYCODE_HOME" -> svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+            "BACK", "KEYCODE_BACK" -> svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+            "RECENTS", "APP_SWITCH", "KEYCODE_APP_SWITCH" -> svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
             "NOTIFICATIONS" -> svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS)
-            "ENTER" -> svc.performEnterAction()
+            "ENTER", "RETURN", "KEYCODE_ENTER" -> svc.performEnterAction()
             else -> false
         }
     }

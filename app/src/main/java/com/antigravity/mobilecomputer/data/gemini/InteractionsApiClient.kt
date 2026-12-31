@@ -1,13 +1,19 @@
 package com.antigravity.mobilecomputer.data.gemini
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 interface GeminiInteractionsGateway {
     suspend fun createInteraction(apiKey: String, bodyJson: String): Result<ParsedInteractionResponse>
@@ -27,26 +33,42 @@ class InteractionsApiClient(
             return@withContext Result.failure(IllegalStateException("Gemini API key is missing. Add it in Settings."))
         }
 
-        try {
-            val request = Request.Builder()
-                .url(INTERACTIONS_URL)
-                .header("x-goog-api-key", trimmedKey)
-                .header("Content-Type", "application/json")
-                .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
-                .build()
+        val request = Request.Builder()
+            .url(INTERACTIONS_URL)
+            .header("x-goog-api-key", trimmedKey)
+            .header("Content-Type", "application/json")
+            .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
 
-            httpClient.newCall(request).execute().use { response ->
-                val rawBody = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    val safeMsg = parseSafeErrorMessage(response.code, rawBody, trimmedKey)
-                    return@withContext Result.failure(IllegalStateException(safeMsg))
+        val call = httpClient.newCall(request)
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!cont.isActive) return
+                    val msg = (e.message ?: "Network error").replace(trimmedKey, "***")
+                    cont.resume(Result.failure(IllegalStateException("Gemini API request failed: $msg")))
                 }
-                val parsed = InteractionsJsonCodec.parseInteractionResponse(rawBody)
-                Result.success(parsed)
-            }
-        } catch (e: Exception) {
-            val msg = (e.message ?: "Network error").replace(trimmedKey, "***")
-            Result.failure(IllegalStateException("Gemini API request failed: $msg"))
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { res ->
+                        if (!cont.isActive) return
+                        try {
+                            val rawBody = res.body?.string().orEmpty()
+                            if (!res.isSuccessful) {
+                                val safeMsg = parseSafeErrorMessage(res.code, rawBody, trimmedKey)
+                                cont.resume(Result.failure(IllegalStateException(safeMsg)))
+                                return
+                            }
+                            val parsed = InteractionsJsonCodec.parseInteractionResponse(rawBody)
+                            cont.resume(Result.success(parsed))
+                        } catch (e: Exception) {
+                            val msg = (e.message ?: "Response parse error").replace(trimmedKey, "***")
+                            cont.resume(Result.failure(IllegalStateException("Gemini API error: $msg")))
+                        }
+                    }
+                }
+            })
         }
     }
 

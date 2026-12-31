@@ -236,6 +236,13 @@ object InteractionsJsonCodec {
                         put("mime_type", att.mimeType)
                     })
                 }
+                is InputAttachment.Document -> {
+                    array.put(JSONObject().apply {
+                        put("type", "document")
+                        put("data", att.base64Data)
+                        put("mime_type", att.mimeType)
+                    })
+                }
             }
         }
         if (!screenshotBase64Png.isNullOrBlank()) {

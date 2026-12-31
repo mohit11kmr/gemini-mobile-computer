@@ -31,16 +31,40 @@ class ActionGuardrailClassifierTest {
     }
 
     @Test
-    fun flagsForConfirmation_pressEnterInMessageOrSubmitContextRequiresConfirm() {
+    fun typeDraft_withPressEnterFalse_allowedEvenIfViewIdMentionsSend() {
         val ctx = ActionContext(
             actionName = "type",
-            intent = "Type reply and press enter to send message",
-            nodeViewId = "com.whatsapp:id/send_btn",
-            nodeContentDesc = "Send"
+            intent = "Type draft message",
+            nodeViewId = "com.whatsapp:id/send_message_input",
+            nodeContentDesc = "Type a message",
+            pressEnter = false
         )
         val result = ActionGuardrailClassifier.evaluate(ctx, extraPromptsEnabled = false)
-        assertEquals(GuardrailDecision.REQUIRE_CONFIRMATION, result.decision)
-        assertEquals(GuardrailCategory.SEND_MESSAGE_OR_EMAIL, result.category)
+        assertEquals(GuardrailDecision.ALLOW, result.decision)
+    }
+
+    @Test
+    fun typeWithPressEnterTrue_orGenericEnterKeyInMessaging_requiresConfirm() {
+        val typeEnter = ActionContext(
+            actionName = "type",
+            intent = "Type reply",
+            windowPackage = "com.whatsapp",
+            nodeViewId = "com.whatsapp:id/entry",
+            pressEnter = true
+        )
+        val result1 = ActionGuardrailClassifier.evaluate(typeEnter, extraPromptsEnabled = false)
+        assertEquals(GuardrailDecision.REQUIRE_CONFIRMATION, result1.decision)
+        assertEquals(GuardrailCategory.SEND_MESSAGE_OR_EMAIL, result1.category)
+
+        val pressEnter = ActionContext(
+            actionName = "press_key",
+            intent = "Press enter",
+            windowPackage = "com.google.android.gm",
+            nodeText = "Send email",
+            pressEnter = true
+        )
+        val result2 = ActionGuardrailClassifier.evaluate(pressEnter, extraPromptsEnabled = false)
+        assertEquals(GuardrailDecision.REQUIRE_CONFIRMATION, result2.decision)
     }
 
     @Test
@@ -57,7 +81,7 @@ class ActionGuardrailClassifierTest {
     }
 
     @Test
-    fun yieldsToUser_onPinBankingOrUpiPasswordScreen() {
+    fun yieldsToUser_onPinBankingOrUpiPasswordScreenAndWindowTextScan() {
         val cases = listOf(
             ActionContext(actionName = "click", intent = "Tap 4 on keypad", nodeText = "Enter UPI PIN"),
             ActionContext(actionName = "type", intent = "Enter CVV", nodeText = "CVV"),
@@ -70,6 +94,15 @@ class ActionGuardrailClassifierTest {
             assertEquals("Expected YIELD_TO_USER for ${ctx.intent}", GuardrailDecision.YIELD_TO_USER, result.decision)
             assertEquals(GuardrailCategory.PIN_OR_SECURE_SCREEN, result.category)
         }
+
+        // Window-level scan catches sibling header even when tapped digit is just "5"
+        val windowResult = ActionGuardrailClassifier.evaluateWindowSecurity(
+            windowPackage = "com.phonepe.app",
+            visibleWindowText = "State Bank of India XXXX1234 Enter 6-digit UPI PIN 1 2 3 4 5 6",
+            hasPasswordField = true
+        )
+        assertEquals(GuardrailDecision.YIELD_TO_USER, windowResult.decision)
+        assertEquals(GuardrailCategory.PIN_OR_SECURE_SCREEN, windowResult.category)
     }
 
     @Test

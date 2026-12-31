@@ -76,23 +76,25 @@ data class SettingsUiState(
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
-    private val apiKeyStore = ApiKeyStore(appContext)
     private val apiClient = InteractionsApiClient()
     private val diagnostics = DeviceDiagnosticsProvider(appContext)
     private val workspace = WorkspaceStorage(File(appContext.filesDir, "workspace"))
     private val historyStore = ChatHistoryStore(File(appContext.filesDir, "chat_history.json"))
     private val phoneController = AndroidPhoneController(appContext)
     private val overlayManager = AgentOverlayManager(appContext)
+    private val apiKeyStore: ApiKeyStore by lazy { ApiKeyStore(appContext) }
 
-    private val orchestrator = AgentOrchestrator(
-        gateway = apiClient,
-        settingsStore = apiKeyStore,
-        deviceTools = diagnostics,
-        workspaceStorage = workspace,
-        phoneController = phoneController,
-        confirmationPrompter = overlayManager,
-        chatHistoryStore = historyStore
-    )
+    private val orchestrator: AgentOrchestrator by lazy {
+        AgentOrchestrator(
+            gateway = apiClient,
+            settingsStore = apiKeyStore,
+            deviceTools = diagnostics,
+            workspaceStorage = workspace,
+            phoneController = phoneController,
+            confirmationPrompter = overlayManager,
+            chatHistoryStore = historyStore
+        )
+    }
 
     val agentState: StateFlow<AgentUiState> = orchestrator.uiState
     val pendingConfirmation: StateFlow<PendingConfirmationUi?> = overlayManager.pendingInAppConfirmation
@@ -112,6 +114,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _workspaceFiles = MutableStateFlow<List<WorkspaceFileInfo>>(emptyList())
     val workspaceFiles: StateFlow<List<WorkspaceFileInfo>> = _workspaceFiles.asStateFlow()
 
+    private val _filePreview = MutableStateFlow<Pair<String, String>?>(null)
+    val filePreview: StateFlow<Pair<String, String>?> = _filePreview.asStateFlow()
+
     private val _settingsState = MutableStateFlow(SettingsUiState())
     val settingsState: StateFlow<SettingsUiState> = _settingsState.asStateFlow()
 
@@ -121,7 +126,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var activeRunJob: Job? = null
 
     init {
-        refreshAll()
+        viewModelScope.launch(Dispatchers.IO) {
+            orchestrator.loadInitialHistory()
+            refreshAllInternal()
+        }
     }
 
     fun selectTab(tab: AppTab) {
@@ -134,10 +142,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshAll() {
-        refreshHealth()
-        refreshWorkspaceFiles()
-        refreshSettingsAndPermissions()
+    private fun refreshAllInternal() {
+        val h = diagnostics.getDeviceHealth()
+        val sr = diagnostics.getStorageAndRam()
+        val net = diagnostics.getNetworkStatus()
+        val apps = diagnostics.listInstalledApps(_healthState.value.appFilter.ifBlank { null })
+        _healthState.update { it.copy(health = h, storageRam = sr, network = net, apps = apps) }
+        _workspaceFiles.value = workspace.listFiles()
+        refreshSettingsSync()
     }
 
     fun toggleScreenControlMode() {
@@ -166,7 +178,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearChat() {
-        orchestrator.clearConversation()
+        viewModelScope.launch(Dispatchers.IO) {
+            orchestrator.clearConversation()
+        }
     }
 
     fun attachFromUri(uri: Uri) {
@@ -175,7 +189,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (attachment != null) {
                 _pendingAttachments.update { it + attachment }
             } else {
-                _statusBanner.value = "Could not read selected file."
+                _statusBanner.value = "Could not read selected file (or file exceeds 5 MB limit)."
             }
         }
     }
@@ -225,8 +239,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun readWorkspaceText(filename: String): String {
-        return runCatching { workspace.readText(filename) }.getOrElse { "Error: ${it.message}" }
+    fun openWorkspacePreview(filename: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val text = runCatching { workspace.readText(filename) }.getOrElse { "Error: ${it.message}" }
+            _filePreview.value = filename to text
+        }
+    }
+
+    fun dismissWorkspacePreview() {
+        _filePreview.value = null
     }
 
     fun createWorkspaceFile(filename: String, content: String) {
@@ -254,8 +275,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val displayName = resolveDisplayName(uri)
                     .replace(Regex("[/\\\\]"), "_")
                     .ifBlank { "imported_${System.currentTimeMillis()}.txt" }
-                val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: error("Cannot open file stream")
+                val bytes = appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                    readBytesCapped(stream, MAX_ATTACHMENT_BYTES)
+                } ?: error("Cannot open file stream")
                 workspace.writeBytes(displayName, bytes)
             }.onSuccess { info ->
                 refreshWorkspaceFiles()
@@ -269,9 +291,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun sendWorkspaceFileToAgent(filename: String) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val content = workspace.readText(filename, maxChars = 40000)
-                _pendingAttachments.update { it + InputAttachment.TextFile(filename, content) }
-            }.onSuccess {
+                if (filename.lowercase().endsWith(".pdf")) {
+                    val file = workspace.resolveSafeFile(filename)
+                    val bytes = file.readBytes()
+                    if (bytes.size > MAX_ATTACHMENT_BYTES) error("PDF exceeds 5 MB limit")
+                    val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                    InputAttachment.Document(filename, "application/pdf", b64)
+                } else {
+                    val content = workspace.readText(filename, maxChars = MAX_TEXT_CHARS)
+                    InputAttachment.TextFile(filename, content)
+                }
+            }.onSuccess { att ->
+                _pendingAttachments.update { it + att }
                 withContext(Dispatchers.Main) {
                     _selectedTab.value = AppTab.AGENT
                 }
@@ -281,23 +312,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun buildShareIntent(filename: String): Intent? {
-        return runCatching {
-            val file = workspace.resolveSafeFile(filename)
-            val uri = FileProvider.getUriForFile(
-                appContext,
-                "${BuildConfig.APPLICATION_ID}.fileprovider",
-                file
-            )
-            Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    fun shareWorkspaceFile(filename: String, onReady: (Intent) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val intent = runCatching {
+                val file = workspace.resolveSafeFile(filename)
+                val uri = FileProvider.getUriForFile(
+                    appContext,
+                    "${BuildConfig.APPLICATION_ID}.fileprovider",
+                    file
+                )
+                val mime = if (filename.lowercase().endsWith(".pdf")) "application/pdf" else "text/plain"
+                Intent(Intent.ACTION_SEND).apply {
+                    type = mime
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            }.getOrNull()
+            if (intent != null) {
+                withContext(Dispatchers.Main) { onReady(intent) }
             }
-        }.getOrNull()
+        }
     }
 
     fun refreshSettingsAndPermissions() {
+        viewModelScope.launch(Dispatchers.IO) {
+            refreshSettingsSync()
+        }
+    }
+
+    private fun refreshSettingsSync() {
         val rawKey = apiKeyStore.getApiKey()
         val masked = if (rawKey.length >= 8) {
             "${rawKey.take(4)}••••••••${rawKey.takeLast(4)}"
@@ -330,34 +373,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveApiKey(rawKey: String) {
-        apiKeyStore.setApiKey(rawKey)
-        refreshSettingsAndPermissions()
-        _settingsState.update { it.copy(connectionMessage = "API key saved securely.") }
+        viewModelScope.launch(Dispatchers.IO) {
+            apiKeyStore.setApiKey(rawKey)
+            refreshSettingsSync()
+            _settingsState.update { it.copy(connectionMessage = "API key saved securely.") }
+        }
     }
 
     fun selectModel(model: String) {
-        apiKeyStore.setSelectedModel(model)
-        refreshSettingsAndPermissions()
+        viewModelScope.launch(Dispatchers.IO) {
+            apiKeyStore.setSelectedModel(model)
+            refreshSettingsSync()
+        }
     }
 
     fun setExtraPromptsEnabled(enabled: Boolean) {
-        apiKeyStore.setExtraPromptsEnabled(enabled)
-        refreshSettingsAndPermissions()
+        viewModelScope.launch(Dispatchers.IO) {
+            apiKeyStore.setExtraPromptsEnabled(enabled)
+            refreshSettingsSync()
+        }
     }
 
     fun testGeminiConnection(optionalUnsavedKey: String? = null) {
-        val keyToTest = optionalUnsavedKey?.trim()?.takeIf { it.isNotEmpty() } ?: apiKeyStore.getApiKey()
-        if (keyToTest.isBlank()) {
-            _settingsState.update { it.copy(connectionMessage = "Please enter an API key first.") }
-            return
-        }
-        if (!optionalUnsavedKey.isNullOrBlank()) {
-            apiKeyStore.setApiKey(optionalUnsavedKey)
-            refreshSettingsAndPermissions()
-        }
-        _settingsState.update { it.copy(isTestingConnection = true, connectionMessage = "Testing Gemini API...") }
         viewModelScope.launch {
-            val res = apiClient.testConnection(keyToTest, apiKeyStore.getSelectedModel())
+            val savedKey = withContext(Dispatchers.IO) { apiKeyStore.getApiKey() }
+            val keyToTest = optionalUnsavedKey?.trim()?.takeIf { it.isNotEmpty() } ?: savedKey
+            if (keyToTest.isBlank()) {
+                _settingsState.update { it.copy(connectionMessage = "Please enter an API key first.") }
+                return@launch
+            }
+            val model = withContext(Dispatchers.IO) { apiKeyStore.getSelectedModel() }
+            _settingsState.update { it.copy(isTestingConnection = true, connectionMessage = "Testing Gemini API...") }
+            val res = apiClient.testConnection(keyToTest, model)
+            if (res.isSuccess && !optionalUnsavedKey.isNullOrBlank()) {
+                withContext(Dispatchers.IO) {
+                    apiKeyStore.setApiKey(optionalUnsavedKey)
+                    refreshSettingsSync()
+                }
+            }
             _settingsState.update {
                 it.copy(
                     isTestingConnection = false,
@@ -378,30 +431,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return runCatching {
             val name = resolveDisplayName(uri)
             val mime = appContext.contentResolver.getType(uri).orEmpty()
-            if (mime.startsWith("image/")) {
-                val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
-                val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-                val target = CoordinateScaler.scaledBitmapSize(decoded.width, decoded.height, 1280)
-                val scaled = if (target.width != decoded.width || target.height != decoded.height) {
-                    Bitmap.createScaledBitmap(decoded, target.width, target.height, true)
-                } else {
-                    decoded
+            when {
+                mime.startsWith("image/") -> {
+                    val bytes = appContext.contentResolver.openInputStream(uri)?.use {
+                        readBytesCapped(it, MAX_ATTACHMENT_BYTES)
+                    } ?: return null
+                    val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+                    val target = CoordinateScaler.scaledBitmapSize(decoded.width, decoded.height, 1280)
+                    val scaled = if (target.width != decoded.width || target.height != decoded.height) {
+                        Bitmap.createScaledBitmap(decoded, target.width, target.height, true)
+                    } else {
+                        decoded
+                    }
+                    val out = ByteArrayOutputStream()
+                    scaled.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    if (scaled !== decoded) scaled.recycle()
+                    decoded.recycle()
+                    val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                    InputAttachment.Image(name = name, mimeType = "image/png", base64Data = b64)
                 }
-                val out = ByteArrayOutputStream()
-                scaled.compress(Bitmap.CompressFormat.PNG, 100, out)
-                if (scaled !== decoded) scaled.recycle()
-                decoded.recycle()
-                val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-                InputAttachment.Image(name = name, mimeType = "image/png", base64Data = b64)
-            } else {
-                val text = appContext.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
-                    val buf = CharArray(48000)
-                    val read = it.read(buf)
-                    if (read <= 0) "" else String(buf, 0, read)
-                }.orEmpty()
-                InputAttachment.TextFile(name = name, content = text)
+                mime == "application/pdf" || name.lowercase().endsWith(".pdf") -> {
+                    val bytes = appContext.contentResolver.openInputStream(uri)?.use {
+                        readBytesCapped(it, MAX_ATTACHMENT_BYTES)
+                    } ?: return null
+                    val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                    InputAttachment.Document(name = name, mimeType = "application/pdf", base64Data = b64)
+                }
+                else -> {
+                    val text = appContext.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
+                        val sb = StringBuilder()
+                        val buf = CharArray(4096)
+                        while (sb.length < MAX_TEXT_CHARS) {
+                            val toRead = minOf(buf.size, MAX_TEXT_CHARS - sb.length)
+                            val n = reader.read(buf, 0, toRead)
+                            if (n <= 0) break
+                            sb.append(buf, 0, n)
+                        }
+                        sb.toString()
+                    }.orEmpty()
+                    InputAttachment.TextFile(name = name, content = text)
+                }
             }
         }.getOrNull()
+    }
+
+    private fun readBytesCapped(stream: java.io.InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = stream.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) {
+                throw IllegalArgumentException("File exceeds ${maxBytes / (1024 * 1024)} MB limit")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
     }
 
     private fun resolveDisplayName(uri: Uri): String {
@@ -415,5 +502,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         return uri.lastPathSegment?.substringAfterLast('/') ?: "attachment.txt"
+    }
+
+    companion object {
+        private const val MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
+        private const val MAX_TEXT_CHARS = 48_000
     }
 }

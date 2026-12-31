@@ -43,16 +43,16 @@ import com.antigravity.mobilecomputer.data.device.WorkspaceFileInfo
 @Composable
 fun FilesScreen(
     files: List<WorkspaceFileInfo>,
+    filePreview: Pair<String, String>?,
     onImportFileClick: () -> Unit,
     onCreateFile: (String, String) -> Unit,
-    onReadFile: (String) -> String,
+    onOpenPreview: (String) -> Unit,
+    onDismissPreview: () -> Unit,
     onSendToGemini: (String) -> Unit,
     onShareFile: (String) -> Unit,
     onDeleteFile: (String) -> Unit
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
-    var previewTitle by remember { mutableStateOf<String?>(null) }
-    var previewContent by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier
@@ -66,7 +66,7 @@ fun FilesScreen(
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "Gemini ke generated notes/scripts aur phone se import ki gayi files (logs, text, CSV) yahan safe rehti hain.",
+            text = "Gemini ke generated notes/scripts aur phone se import ki gayi files (logs, text, CSV, PDF) yahan safe rehti hain.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -97,7 +97,7 @@ fun FilesScreen(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
             ) {
                 Text(
-                    text = "Workspace abhi khali hai. 'Import File' se phone ki koi log/text file layein ya 'New Note' banayein.",
+                    text = "Workspace abhi khali hai. 'Import File' se phone ki koi log/text/PDF file layein ya 'New Note' banayein.",
                     modifier = Modifier.padding(16.dp),
                     style = MaterialTheme.typography.bodyMedium
                 )
@@ -132,10 +132,7 @@ fun FilesScreen(
                             }
                             Spacer(Modifier.height(6.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                TextButton(onClick = {
-                                    previewTitle = file.name
-                                    previewContent = onReadFile(file.name)
-                                }) {
+                                TextButton(onClick = { onOpenPreview(file.name) }) {
                                     Text("Preview")
                                 }
                                 TextButton(onClick = { onSendToGemini(file.name) }) {
@@ -195,28 +192,28 @@ fun FilesScreen(
         )
     }
 
-    if (previewTitle != null) {
+    if (filePreview != null) {
+        val (title, body) = filePreview
         AlertDialog(
-            onDismissRequest = { previewTitle = null },
-            title = { Text(previewTitle.orEmpty()) },
+            onDismissRequest = onDismissPreview,
+            title = { Text(title) },
             text = {
                 Text(
-                    text = previewContent,
+                    text = body,
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     style = MaterialTheme.typography.bodySmall
                 )
             },
             confirmButton = {
                 Button(onClick = {
-                    val target = previewTitle
-                    previewTitle = null
-                    if (target != null) onSendToGemini(target)
+                    onDismissPreview()
+                    onSendToGemini(title)
                 }) {
                     Text("Analyze with Gemini")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { previewTitle = null }) {
+                TextButton(onClick = onDismissPreview) {
                     Text("Close")
                 }
             }

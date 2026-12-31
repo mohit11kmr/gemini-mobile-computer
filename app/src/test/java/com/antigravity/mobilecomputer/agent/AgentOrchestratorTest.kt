@@ -18,7 +18,9 @@ import com.antigravity.mobilecomputer.service.GuardrailCategory
 import com.antigravity.mobilecomputer.service.NodeSnapshot
 import com.antigravity.mobilecomputer.service.PhoneController
 import com.antigravity.mobilecomputer.service.ScreenCaptureResult
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -285,10 +287,204 @@ class AgentOrchestratorTest {
         assertTrue(lastText.contains("20", ignoreCase = true))
     }
 
+    @Test
+    fun mode1_preservesLastSettledInteractionIdWhenFollowUpRequiresActionFails() = runTest {
+        val gateway = FakeGateway(
+            listOf(
+                // Turn 1 settles cleanly
+                Result.success(
+                    ParsedInteractionResponse(
+                        id = "settled_1",
+                        status = "completed",
+                        outputText = "First reply",
+                        functionCalls = emptyList(),
+                        toolCards = emptyList()
+                    )
+                ),
+                // Turn 2 returns requires_action, then follow-up network call fails!
+                Result.success(
+                    ParsedInteractionResponse(
+                        id = "broken_pending_2",
+                        status = "requires_action",
+                        outputText = null,
+                        functionCalls = listOf(
+                            FunctionCallInfo("fc_h", "get_device_health", emptyMap(), null)
+                        ),
+                        toolCards = emptyList()
+                    )
+                ),
+                Result.failure(IllegalStateException("Timeout sending function_result")),
+                // Turn 3: new user message must reference settled_1, NOT broken_pending_2
+                Result.success(
+                    ParsedInteractionResponse(
+                        id = "settled_3",
+                        status = "completed",
+                        outputText = "Recovered cleanly",
+                        functionCalls = emptyList(),
+                        toolCards = emptyList()
+                    )
+                )
+            )
+        )
+        val orchestrator = createOrchestrator(gateway = gateway)
+
+        orchestrator.sendUserMessage("Hi")
+        assertEquals("settled_1", orchestrator.uiState.value.currentInteractionId)
+
+        orchestrator.sendUserMessage("Check health")
+        assertEquals("settled_1", orchestrator.uiState.value.currentInteractionId)
+
+        orchestrator.sendUserMessage("Try again")
+        val thirdReq = JSONObject(gateway.recordedBodies[3])
+        assertEquals("settled_1", thirdReq.getString("previous_interaction_id"))
+        assertEquals("settled_3", orchestrator.uiState.value.currentInteractionId)
+    }
+
+    @Test
+    fun mode2_abortsBeforeUploadingScreenshotWhenWindowHasPinScreen() = runTest {
+        val gateway = FakeGateway(emptyList())
+        val phone = FakePhoneController(
+            windowText = "Enter 6-digit UPI PIN",
+            windowPackage = "com.phonepe.app",
+            hasPasswordField = true
+        )
+        val orchestrator = createOrchestrator(gateway = gateway, phone = phone)
+
+        orchestrator.sendUserMessage("Pay now", forceScreenControl = true)
+
+        assertEquals("Must not upload screenshot when PIN screen is already active", 0, gateway.recordedBodies.size)
+        assertEquals(0, phone.captureCount)
+        assertTrue(orchestrator.uiState.value.messages.last().text.contains("PIN", ignoreCase = true))
+    }
+
+    @Test
+    fun mode2_openAppHonorsExtraPromptsToggleAndMode1StopsOnMode2Denial() = runTest {
+        val gateway = FakeGateway(
+            listOf(
+                // Mode 1 triggers run_ui_automation
+                Result.success(
+                    ParsedInteractionResponse(
+                        id = "m1_1",
+                        status = "requires_action",
+                        outputText = null,
+                        functionCalls = listOf(
+                            FunctionCallInfo("call_auto", "run_ui_automation", mapOf("goal" to "Open Calculator"), null)
+                        ),
+                        toolCards = emptyList()
+                    )
+                ),
+                // Mode 2 requests open_app("Calculator")
+                Result.success(
+                    ParsedInteractionResponse(
+                        id = "m2_1",
+                        status = "requires_action",
+                        outputText = null,
+                        functionCalls = listOf(
+                            FunctionCallInfo("cu_open", "open_app", mapOf("app_name" to "Calculator", "intent" to "Open Calculator"), null)
+                        ),
+                        toolCards = emptyList()
+                    )
+                ),
+                // Extra Mode 1 response that MUST NOT be called after Mode 2 user denies!
+                Result.success(
+                    ParsedInteractionResponse(
+                        id = "m1_retry_should_not_run",
+                        status = "completed",
+                        outputText = "Should not reach here",
+                        functionCalls = emptyList(),
+                        toolCards = emptyList()
+                    )
+                )
+            )
+        )
+        val prompter = FakeConfirmationPrompter(approveAll = false)
+        val orchestrator = createOrchestrator(gateway = gateway, prompter = prompter, extraPrompts = true)
+
+        orchestrator.sendUserMessage("Calculator kholo")
+
+        assertEquals(1, prompter.confirmationsAsked.size)
+        assertEquals(GuardrailCategory.OPTIONAL_APP_OR_FILE, prompter.confirmationsAsked[0].third)
+        // Mode 1 must stop immediately on Mode 2 denial without sending a retry call to Gemini
+        assertEquals(2, gateway.recordedBodies.size)
+        assertTrue(orchestrator.uiState.value.messages.last().text.contains("denied", ignoreCase = true) ||
+            orchestrator.uiState.value.messages.last().text.contains("stopped", ignoreCase = true))
+    }
+
+    @Test
+    fun mode1_andMode2_surfaceErrorWhenResponseStatusIsFailed() = runTest {
+        val gateway = FakeGateway(
+            listOf(
+                Result.success(
+                    ParsedInteractionResponse(
+                        id = "failed_1",
+                        status = "failed",
+                        outputText = null,
+                        functionCalls = emptyList(),
+                        toolCards = emptyList()
+                    )
+                )
+            )
+        )
+        val orchestrator = createOrchestrator(gateway = gateway)
+        orchestrator.sendUserMessage("Run task")
+
+        val lastText = orchestrator.uiState.value.messages.last().text
+        assertTrue("Expected failure notice instead of 'Done.': got '$lastText'", lastText.contains("failed", ignoreCase = true))
+    }
+
+    @Test
+    fun stopCurrentRun_unblocksSuspendedConfirmationWithoutDeadlock() = runTest {
+        val gateway = FakeGateway(
+            listOf(
+                Result.success(
+                    ParsedInteractionResponse(
+                        id = "m2_block",
+                        status = "requires_action",
+                        outputText = null,
+                        functionCalls = listOf(
+                            FunctionCallInfo(
+                                id = "cu_del",
+                                name = "click",
+                                arguments = mapOf("x" to 500, "y" to 500, "intent" to "Delete file"),
+                                safetyDecision = null
+                            )
+                        ),
+                        toolCards = emptyList()
+                    )
+                )
+            )
+        )
+        val phone = FakePhoneController(hitNode = NodeSnapshot(text = "Delete", windowPackage = "com.android.files"))
+        val suspendingPrompter = object : ConfirmationPrompter {
+            private var deferred: kotlinx.coroutines.CompletableDeferred<Boolean>? = null
+            override suspend fun confirmAction(title: String, reason: String, category: GuardrailCategory): Boolean {
+                val d = kotlinx.coroutines.CompletableDeferred<Boolean>()
+                deferred = d
+                return d.await()
+            }
+            override fun showStatus(statusText: String, onStop: () -> Unit) {}
+            override fun hideStatus() {
+                deferred?.let { if (!it.isCompleted) it.complete(false) }
+            }
+        }
+        val orchestrator = createOrchestrator(gateway = gateway, phone = phone, prompter = suspendingPrompter)
+
+        val job = launch {
+            orchestrator.sendUserMessage("Delete file", forceScreenControl = true)
+        }
+        yield()
+        yield()
+        orchestrator.stopCurrentRun()
+        job.join()
+
+        assertEquals(0, phone.clickedPoints.size)
+        assertFalse(orchestrator.uiState.value.isRunning)
+    }
+
     private fun createOrchestrator(
         gateway: FakeGateway,
         phone: FakePhoneController = FakePhoneController(),
-        prompter: FakeConfirmationPrompter = FakeConfirmationPrompter(approveAll = true),
+        prompter: ConfirmationPrompter = FakeConfirmationPrompter(approveAll = true),
         extraPrompts: Boolean = false
     ): AgentOrchestrator {
         return AgentOrchestrator(
@@ -358,13 +554,23 @@ class AgentOrchestratorTest {
     private class FakePhoneController(
         private val accessibilityEnabled: Boolean = true,
         private val captureResult: ScreenCaptureResult = ScreenCaptureResult.Success("FAKE_PNG", 1080, 2400, "com.android.calculator2"),
-        private val hitNode: NodeSnapshot = NodeSnapshot(text = "5", windowPackage = "com.android.calculator2")
+        private val hitNode: NodeSnapshot = NodeSnapshot(text = "5", windowPackage = "com.android.calculator2"),
+        private val focusedNode: NodeSnapshot = hitNode,
+        private val windowPackage: String = hitNode.windowPackage,
+        private val windowText: String = "",
+        private val hasPasswordField: Boolean = false
     ) : PhoneController {
         val clickedPoints = mutableListOf<Pair<Float, Float>>()
+        var captureCount = 0
 
         override fun isAccessibilityEnabled(): Boolean = accessibilityEnabled
-        override suspend fun captureScreen(): ScreenCaptureResult = captureResult
+        override suspend fun captureScreen(): ScreenCaptureResult {
+            captureCount++
+            return captureResult
+        }
         override fun hitTestNode(px: Float, py: Float): NodeSnapshot = hitNode
+        override fun hitTestFocusedNode(): NodeSnapshot = focusedNode
+        override fun scanWindowSecurity(): Pair<String, Boolean> = (if (windowText.isBlank()) windowPackage else "$windowPackage $windowText") to hasPasswordField
         override suspend fun performClick(px: Float, py: Float): Boolean {
             clickedPoints.add(px to py)
             return true

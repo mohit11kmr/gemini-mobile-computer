@@ -1,9 +1,17 @@
 package com.antigravity.mobilecomputer.service
 
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -13,6 +21,8 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.content.ContextCompat
+import com.antigravity.mobilecomputer.MainActivity
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,18 +40,28 @@ class AgentOverlayManager(private val context: Context) : ConfirmationPrompter {
 
     private val appContext = context.applicationContext
     private val windowManager = appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val notificationManager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var statusView: View? = null
     private var confirmView: View? = null
     private var activeStopCallback: (() -> Unit)? = null
 
+    @Volatile
+    private var activeConfirmDeferred: CompletableDeferred<Boolean>? = null
+
     private val _pendingInAppConfirmation = MutableStateFlow<PendingConfirmationUi?>(null)
     val pendingInAppConfirmation: StateFlow<PendingConfirmationUi?> = _pendingInAppConfirmation.asStateFlow()
 
+    init {
+        ensureNotificationChannels()
+    }
+
     override fun showStatus(statusText: String, onStop: () -> Unit) {
         activeStopCallback = onStop
+        postStatusNotification(statusText)
         if (!Settings.canDrawOverlays(appContext)) return
+
         mainHandler.post {
             val existing = statusView
             if (existing != null) {
@@ -102,6 +122,8 @@ class AgentOverlayManager(private val context: Context) : ConfirmationPrompter {
     }
 
     override fun hideStatus() {
+        resolveActiveConfirmation(false)
+        cancelNotifications()
         mainHandler.post {
             statusView?.let { runCatching { windowManager.removeView(it) } }
             statusView = null
@@ -116,25 +138,73 @@ class AgentOverlayManager(private val context: Context) : ConfirmationPrompter {
         reason: String,
         category: GuardrailCategory
     ): Boolean {
+        resolveActiveConfirmation(false)
         val deferred = CompletableDeferred<Boolean>()
+        activeConfirmDeferred = deferred
+        deferred.invokeOnCompletion {
+            if (activeConfirmDeferred === deferred) {
+                activeConfirmDeferred = null
+            }
+        }
+
         if (Settings.canDrawOverlays(appContext)) {
             showOverlayConfirmDialog(title, reason, category, deferred)
         } else {
-            _pendingInAppConfirmation.value = PendingConfirmationUi(
-                title = title,
-                reason = reason,
-                category = category,
-                onAllow = {
-                    _pendingInAppConfirmation.value = null
-                    deferred.complete(true)
-                },
-                onDeny = {
-                    _pendingInAppConfirmation.value = null
-                    deferred.complete(false)
-                }
-            )
+            activateInAppFallbackWithNotification(title, reason, category, deferred)
         }
-        return deferred.await()
+
+        return try {
+            deferred.await()
+        } finally {
+            if (activeConfirmDeferred === deferred) {
+                activeConfirmDeferred = null
+            }
+            _pendingInAppConfirmation.value = null
+            notificationManager.cancel(CONFIRM_NOTIF_ID)
+        }
+    }
+
+    private fun resolveActiveConfirmation(approved: Boolean) {
+        val current = activeConfirmDeferred
+        activeConfirmDeferred = null
+        if (current != null && !current.isCompleted) {
+            current.complete(approved)
+        }
+        _pendingInAppConfirmation.value = null
+    }
+
+    private fun activateInAppFallbackWithNotification(
+        title: String,
+        reason: String,
+        category: GuardrailCategory,
+        deferred: CompletableDeferred<Boolean>
+    ) {
+        _pendingInAppConfirmation.value = PendingConfirmationUi(
+            title = title,
+            reason = reason,
+            category = category,
+            onAllow = {
+                _pendingInAppConfirmation.value = null
+                if (!deferred.isCompleted) deferred.complete(true)
+            },
+            onDeny = {
+                _pendingInAppConfirmation.value = null
+                if (!deferred.isCompleted) deferred.complete(false)
+            }
+        )
+        postConfirmNotification(title, reason)
+        // Bring MainActivity forward via AccessibilityService or app context when running cross-app without overlay
+        val launchIntent = Intent(appContext, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        }
+        runCatching {
+            val svc = PhoneControlAccessibilityService.instance
+            if (svc != null) {
+                svc.startActivity(launchIntent)
+            } else {
+                appContext.startActivity(launchIntent)
+            }
+        }
     }
 
     private fun showOverlayConfirmDialog(
@@ -234,20 +304,82 @@ class AgentOverlayManager(private val context: Context) : ConfirmationPrompter {
             }.isSuccess
 
             if (!added && !deferred.isCompleted) {
-                _pendingInAppConfirmation.value = PendingConfirmationUi(
-                    title = title,
-                    reason = reason,
-                    category = category,
-                    onAllow = {
-                        _pendingInAppConfirmation.value = null
-                        deferred.complete(true)
-                    },
-                    onDeny = {
-                        _pendingInAppConfirmation.value = null
-                        deferred.complete(false)
-                    }
-                )
+                activateInAppFallbackWithNotification(title, reason, category, deferred)
             }
         }
+    }
+
+    private fun ensureNotificationChannels() {
+        val statusChannel = NotificationChannel(
+            STATUS_CHANNEL_ID,
+            "Agent Activity Status",
+            NotificationManager.IMPORTANCE_LOW
+        )
+        val confirmChannel = NotificationChannel(
+            CONFIRM_CHANNEL_ID,
+            "Sensitive Action Confirmations",
+            NotificationManager.IMPORTANCE_HIGH
+        )
+        notificationManager.createNotificationChannel(statusChannel)
+        notificationManager.createNotificationChannel(confirmChannel)
+    }
+
+    private fun hasNotificationPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    private fun postStatusNotification(statusText: String) {
+        if (!hasNotificationPermission()) return
+        val openIntent = PendingIntent.getActivity(
+            appContext,
+            100,
+            Intent(appContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = Notification.Builder(appContext, STATUS_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.sym_def_app_icon)
+            .setContentTitle("Gemini Computer Active")
+            .setContentText(statusText)
+            .setOngoing(true)
+            .setContentIntent(openIntent)
+            .build()
+        runCatching { notificationManager.notify(STATUS_NOTIF_ID, notification) }
+    }
+
+    private fun postConfirmNotification(title: String, reason: String) {
+        if (!hasNotificationPermission()) return
+        val openIntent = PendingIntent.getActivity(
+            appContext,
+            101,
+            Intent(appContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = Notification.Builder(appContext, CONFIRM_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setContentTitle("Confirm Action: $title")
+            .setContentText(reason)
+            .setAutoCancel(true)
+            .setContentIntent(openIntent)
+            .build()
+        runCatching { notificationManager.notify(CONFIRM_NOTIF_ID, notification) }
+    }
+
+    private fun cancelNotifications() {
+        runCatching {
+            notificationManager.cancel(STATUS_NOTIF_ID)
+            notificationManager.cancel(CONFIRM_NOTIF_ID)
+        }
+    }
+
+    companion object {
+        private const val STATUS_CHANNEL_ID = "agent_status"
+        private const val CONFIRM_CHANNEL_ID = "agent_confirm"
+        private const val STATUS_NOTIF_ID = 4001
+        private const val CONFIRM_NOTIF_ID = 4002
     }
 }
